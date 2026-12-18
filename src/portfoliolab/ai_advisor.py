@@ -281,6 +281,8 @@ class AIAdvisorService:
             "\n- 중복 ETF 쪼개기 금지 원칙 (매우 중요): ETF는 그 자체로 이미 수십~수백 종목이 분산된 바스켓입니다. "
             "따라서 구성 종목이 크게 겹치는 동일 계열 주식 ETF 여러 개(예: S&P500 + 나스닥100 + 미국테크TOP10 동시 편입, 또는 QQQ + 빅테크 개별주 중복 편입)로 "
             "의미 없이 또 쪼개지 마세요. 서로 상관관계가 다른 자산군(주식·채권·금·리츠 등)끼리만 조합하되 각 자산군 내에서는 대표 ETF 1종목만 깔끔하게 선택하세요."
+            "\n- 표현 원칙: ETF·채권·CD금리·MMF 등 어떤 상품도 예금자보호 대상이 아니므로 '원금 보장', '원금 손실 없음', "
+            "'무위험', '변동성 전혀 없음' 같은 단정 표현을 쓰지 마세요. 대신 '원금 변동이 매우 작은', '가격 변동이 작은'처럼 정도로 표현하세요."
         )
         risk_instruction = (
             "\n- 특별 지침(수익률 위주 MAX_RETURN): 단기 변동성·낙폭 방어보다 장기 복리 수익률(CAGR) 극대화를 최우선으로 합니다. "
@@ -506,12 +508,12 @@ class AIAdvisorService:
                     prop_irp3 = PortfolioProposal(
                         title="IRP 70/30 S&P500 단일 ETF + 금리파킹 2종",
                         style_tag="IRP 정통 지수 집중",
-                        summary="미국 S&P500 단일 ETF 70%와 채권 변동성이 전혀 없는 CD금리 파킹 ETF 30% 딱 두 종목으로 운용합니다.",
+                        summary="미국 S&P500 단일 ETF 70%와 가격 변동이 매우 작은 CD금리 파킹 ETF 30% 딱 두 종목으로 운용합니다.",
                         rebalance_freq="YEARLY",
                         benchmark="360750",
                         allocations=[
                             enrich_allocation(AllocationItem(ticker="360750", weight=70, rationale="미국 S&P500 단일 ETF 70% 정통 성장")),
-                            enrich_allocation(AllocationItem(ticker="459580", weight=30, rationale="원금 손실 없는 CD금리 복리 파킹 + 폭락장 리밸런싱 실탄")),
+                            enrich_allocation(AllocationItem(ticker="459580", weight=30, rationale="원금 변동이 매우 작은 CD금리 복리 파킹 + 폭락장 리밸런싱 실탄")),
                         ],
                         key_risks=["빅테크 집중형 대비 상승장 폭발력은 다소 완만함"],
                     )
@@ -781,7 +783,7 @@ class AIAdvisorService:
                         AllocationItem(ticker="TLT", weight=25, rationale="경기 침체기 강력한 역상관 장기국채"),
                         AllocationItem(ticker="IEF", weight=15, rationale="중기 국채 변동성 완충"),
                         AllocationItem(ticker="GLD", weight=15, rationale="금 현물 위기·인플레이션 방어"),
-                        AllocationItem(ticker="SGOV", weight=10, rationale="무위험 수준 초단기 국채 유동성"),
+                        AllocationItem(ticker="SGOV", weight=10, rationale="가격 변동이 매우 작은 초단기 국채 유동성"),
                     ]
                 ),
                 key_risks=["금리 급등기에 장기채(TLT) 변동성이 확대될 수 있음"],

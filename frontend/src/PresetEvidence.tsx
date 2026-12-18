@@ -40,6 +40,80 @@ export function MddLabel({ ev, hint }: { ev?: Evidence; hint: number }) {
   );
 }
 
+/** Long-run equity average the simulation shrinks toward (≈ e^0.068 − 1). */
+const LONG_RUN_CAGR_PCT = 7;
+const HIGH_CAGR_PCT = 15;
+const EXTREME_CAGR_PCT = 20;
+
+type ReturnCaution = { level: 'high' | 'extreme'; cagr: number; text: string };
+
+/**
+ * Warns when even the longest available history returned far above the long-run average: a boom window,
+ * or (above 20%) winners picked with today's knowledge. Judged on the longest run so a short lucky window
+ * that a proxy-extended history already tempers doesn't trigger it.
+ */
+export function returnCaution(ev?: Evidence): ReturnCaution | null {
+  const run = ev ? longestRun(ev) : null;
+  if (!ev?.measured || !run || run.cagr_pct <= HIGH_CAGR_PCT) return null;
+  const cagr = run.cagr_pct;
+  const basis = `${ym(run.start_date)}~${ym(run.end_date)} ${run.years}년${run.data_kind === 'EXTENDED' ? '(대체 데이터 포함)' : ''}`;
+  if (cagr > EXTREME_CAGR_PCT) {
+    return {
+      level: 'extreme',
+      cagr,
+      text:
+        `${basis} 연 ${cagr.toFixed(1)}%는 장기 평균(약 ${LONG_RUN_CAGR_PCT}%)의 3배 안팎인 이례적인 수치입니다. ` +
+        '지금 시점에서 이미 크게 오른 종목·테마를 골라 과거에 대입한 결과(사후 선택 편향)가 섞여 있어, ' +
+        '앞으로 같은 수익률을 기대하기는 어렵습니다. 시뮬레이션은 이 수익률을 장기 평균 쪽으로 낮춰 계산합니다.',
+    };
+  }
+  return {
+    level: 'high',
+    cagr,
+    text:
+      `${basis} 연 ${cagr.toFixed(1)}%는 장기 평균(약 ${LONG_RUN_CAGR_PCT}%)보다 훨씬 높습니다. ` +
+      '측정 기간이 미국 기술주가 유난히 강했던 상승장과 겹쳐, 같은 성적이 반복된다고 보기 어렵습니다.',
+  };
+}
+
+/** Small marker for list cards; the full explanation lives in the preset's evidence panel. */
+export function ReturnCautionBadge({ ev }: { ev?: Evidence }) {
+  const c = returnCaution(ev);
+  if (!c) return null;
+  return (
+    <span
+      className="badge"
+      title={c.text}
+      style={{ fontSize: '0.7rem', color: 'var(--negative)', borderColor: 'var(--negative)' }}
+    >
+      {c.level === 'extreme' ? '⚠ 사후 선택 편향 주의' : '⚠ 고수익 구간 주의'}
+    </span>
+  );
+}
+
+function ReturnCautionBox({ ev }: { ev: Evidence }) {
+  const c = returnCaution(ev);
+  if (!c) return null;
+  return (
+    <div
+      role="note"
+      style={{
+        fontSize: '0.76rem',
+        lineHeight: 1.5,
+        background: 'var(--negative-bg, #fef2f2)',
+        border: '1px solid #fca5a5',
+        borderRadius: '0.4rem',
+        padding: '0.4rem 0.55rem',
+      }}
+    >
+      <strong style={{ color: 'var(--negative)' }}>
+        {c.level === 'extreme' ? '⚠ 이 수익률을 그대로 믿지 마세요' : '⚠ 높은 수익률 구간 주의'}
+      </strong>
+      <div>{c.text}</div>
+    </div>
+  );
+}
+
 function RunRow({ run, label }: { run: EvidenceRun; label: string }) {
   return (
     <tr>
@@ -207,6 +281,8 @@ export function PresetEvidencePanel({ ev, loading }: { ev?: Evidence; loading: b
           </span>
         )}
       </div>
+
+      <ReturnCautionBox ev={ev} />
 
       <DrawdownInMoney run={stressRun} currency={ev.base_currency} />
 

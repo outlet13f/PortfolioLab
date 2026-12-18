@@ -1,7 +1,7 @@
 import React, { useEffect, useId, useState } from 'react';
 import { Award, BookmarkPlus, Compass, PieChart, Search, TrendingUp } from 'lucide-react';
 import { api } from './api';
-import { MddLabel } from './PresetEvidence';
+import { MddLabel, ReturnCautionBadge, returnCaution } from './PresetEvidence';
 import type {
   AccountType,
   DiscoverPortfolioItem,
@@ -184,6 +184,11 @@ export function DiscoverPanel({
             <div style={{ gridColumn: '1 / -1' }}>
               <MddLabel ev={evidenceByKey?.get(item.key)} hint={item.expected_mdd_hint_pct} />
             </div>
+            {returnCaution(evidenceByKey?.get(item.key)) && (
+              <div style={{ gridColumn: '1 / -1' }}>
+                <ReturnCautionBadge ev={evidenceByKey?.get(item.key)} />
+              </div>
+            )}
           </div>
 
           {/* Compatible account badges */}
