@@ -557,3 +557,50 @@ def test_max_return_risk_tolerance_across_discover_ai_and_optimizer(tmp_path: Pa
     opt_weights = {a["ticker"]: a["weight"] for a in opt_resp.json()}
     assert opt_weights["NVDA"] > opt_weights["IEF"]
     assert opt_weights["NVDA"] > opt_weights["SGOV"]
+
+
+def test_html_and_markdown_plan_export_with_basis(tmp_path: Path) -> None:
+    app = create_app(db_path=tmp_path / "test.db")
+    client = TestClient(app)
+    _seed_synthetic_market(client)
+
+    allocs = [{"ticker": "360750", "weight": 60, "rationale": "<script>alert(1)</script>"}, {"ticker": "305080", "weight": 40}]
+    portfolio = {
+        "name": "가족 <노후> 계획",
+        "description": "A & B",
+        "base_currency": "KRW",
+        "benchmark": "360750",
+        "rebalance_freq": "QUARTERLY",
+        "allocations": allocs,
+    }
+    backtest = client.post(
+        "/api/backtest",
+        json={"allocations": allocs, "start_date": "2021-02-01", "end_date": "2024-01-25", "benchmark": "360750"},
+    ).json()
+    sim = client.post(
+        "/api/simulate",
+        json={"allocations": allocs, "horizon_years": 5, "lookback_years": 3, "goal_amount": 100_000_000, "num_paths": 200},
+    ).json()
+    payload = {"portfolio": portfolio, "backtest": backtest, "simulation": sim}
+
+    html = client.post("/api/export/html", json=payload)
+    assert html.status_code == 200 and html.headers["content-type"].startswith("text/html")
+    doc = html.text
+    assert doc.startswith("<!DOCTYPE html>") and "@page" in doc
+    # user text is escaped, never executed
+    assert "<script>alert(1)</script>" not in doc and "&lt;script&gt;" in doc
+    assert "가족 &lt;노후&gt; 계획" in doc and "A &amp; B" in doc
+    # every section and the simulation basis are there, with inline charts
+    # sections are numbered by what is included (no rebalance here -> simulation is 3)
+    for heading in ("1. 목표 자산배분", "2. 과거 성과 백테스트", "3. 미래 예상 시뮬레이션", "판단 근거", "가정이 달라지면", "모델의 한계"):
+        assert heading in doc
+    assert "TIGER 미국S&amp;P500" in doc  # bare tickers are enriched from the catalog
+    assert doc.count("<svg") == 2
+    assert f"{sim['basis']['expected_annual_return_pct']:.2f}%" in doc
+
+    md = client.post("/api/export/markdown", json=payload).text
+    assert "### 판단 근거" in md and "기대수익률이 2%p 낮다면" in md
+
+    # portfolio only: no empty sections, no charts
+    bare = client.post("/api/export/html", json={"portfolio": portfolio}).text
+    assert "1. 목표 자산배분" in bare and "2. 과거 성과" not in bare and "<svg" not in bare

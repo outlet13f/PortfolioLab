@@ -34,6 +34,7 @@ from portfoliolab.models import (
 )
 from portfoliolab.quant import QuantEngine
 from portfoliolab.rebalance import RebalanceCalculator, parse_holdings_csv
+from portfoliolab.report_html import render_portfolio_html
 from portfoliolab.storage import Storage
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
@@ -187,6 +188,12 @@ def create_app(db_path: Path | str | None = None) -> FastAPI:
     def export_markdown(req: ExportMarkdownRequest) -> PlainTextResponse:
         md = render_portfolio_markdown(req.portfolio, req.backtest, req.rebalance, req.simulation)
         return PlainTextResponse(content=md, media_type="text/markdown; charset=utf-8")
+
+    @app.post("/api/export/html", response_class=HTMLResponse)
+    def export_html(req: ExportMarkdownRequest) -> HTMLResponse:
+        """Self-contained, print-ready plan: save as .html or print to PDF from the browser."""
+        html_doc = render_portfolio_html(req.portfolio, req.backtest, req.rebalance, req.simulation)
+        return HTMLResponse(content=html_doc)
 
     @app.post("/api/export/rebalance-csv")
     def export_rebalance_csv(reb: RebalanceResponse) -> Response:

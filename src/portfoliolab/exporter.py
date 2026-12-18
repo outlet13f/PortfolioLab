@@ -102,6 +102,38 @@ def render_portfolio_markdown(
                 f"- **목표 자산({cur_sym}{s.goal_amount:,.0f}) 달성 확률**: **{s.goal_achievement_prob_pct:.1f}%** ({goal_yr})",
             ]
         )
+        b = simulation.basis
+        if b:
+            lines.extend(["", "### 판단 근거", ""])
+            if b.cautions:
+                lines.append("> **먼저 확인하세요**")
+                lines.extend(f"> - {c}" for c in b.cautions)
+                lines.append("")
+            lines.extend(
+                [
+                    f"1. **사용한 데이터**: 실제 일별 시세 {b.data_years}년치 ({b.data_start} ~ {b.data_end}, 요청 {b.lookback_years_requested}년). "
+                    f"이 기간 연복리 {b.hist_cagr_pct:+.1f}%, 최대 낙폭 -{b.hist_max_drawdown_pct:.1f}%, 최악의 한 달 {b.hist_worst_month_pct:+.1f}%",
+                    f"2. **기대수익률 {b.expected_annual_return_pct:.2f}%**: 과거 {b.hist_cagr_pct:.2f}% × {b.hist_weight_pct:.0f}% + "
+                    f"장기 평균 {b.equilibrium_return_pct:.2f}% × {100 - b.hist_weight_pct:.0f}% (로그수익률 기준)",
+                    f"3. **변동성 {b.volatility_pct:.2f}%**: 과거 일별 등락을 연환산, 매달 수익률을 무작위로 뽑아 {b.num_paths:,}개 경로 생성",
+                    f"4. **목표 달성 확률**: {b.num_paths:,}개 경로 중 {s.horizon_years}년 뒤 목표 이상인 경로의 비율",
+                    "5. **배당·인출**: 종목별 예상 배당률 가중평균 × 중앙값 자산(세전) / 중앙값 자산의 연 4% ÷ 12",
+                    "",
+                    "| 가정 | 연 기대수익률 | " + f"{s.horizon_years}년 후 중앙값 | 목표 달성 확률 |",
+                    "| :--- | ---: | ---: | ---: |",
+                ]
+            )
+            lines.extend(
+                f"| {sc.label} | {sc.expected_annual_return_pct:.2f}% | {cur_sym}{sc.final_p50:,.0f} | {sc.goal_achievement_prob_pct:.1f}% |"
+                for sc in b.scenarios
+            )
+            lines.extend(
+                [
+                    "",
+                    f"- 모델 한계: 정규분포 독립 추출이라 폭락을 과소평가합니다 (과거 최악의 달이 모델에서 월 {b.model_worst_month_prob_pct:.2f}% 확률). "
+                    "매매 비용·세금 미반영.",
+                ]
+            )
 
     lines.append("")
     return "\n".join(lines)

@@ -176,6 +176,21 @@ export const api = {
     return res.text();
   },
 
+  exportHtml: async (payload: {
+    portfolio: PortfolioRecord;
+    backtest?: BacktestResponse | null;
+    rebalance?: RebalanceResponse | null;
+    simulation?: SimulationResponse | null;
+  }): Promise<string> => {
+    const res = await fetch('/api/export/html', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    if (!res.ok) throw new Error('HTML 계획서 생성에 실패했습니다.');
+    return res.text();
+  },
+
   downloadRebalanceCsv: async (rebalance: RebalanceResponse): Promise<void> => {
     const res = await fetch('/api/export/rebalance-csv', {
       method: 'POST',

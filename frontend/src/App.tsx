@@ -242,6 +242,8 @@ export default function App() {
   const [evidenceLoading, setEvidenceLoading] = useState(true);
   const [savedPortfolios, setSavedPortfolios] = useState<PortfolioRecord[]>([]);
   const [reportMarkdown, setReportMarkdown] = useState('');
+  const [reportHtml, setReportHtml] = useState('');
+  const reportFrameRef = useRef<HTMLIFrameElement | null>(null);
 
   const presetDialogRef = useRef<HTMLDialogElement | null>(null);
   const savedDialogRef = useRef<HTMLDialogElement | null>(null);
@@ -570,7 +572,7 @@ export default function App() {
 
   const handleOpenReport = async () => {
     try {
-      const md = await api.exportMarkdown({
+      const payload = {
         portfolio: {
           id: portfolioId,
           name: portfolioName,
@@ -583,12 +585,34 @@ export default function App() {
         backtest,
         rebalance: rebalanceRes,
         simulation: simulationRes,
-      });
+      };
+      const [md, html] = await Promise.all([api.exportMarkdown(payload), api.exportHtml(payload)]);
       setReportMarkdown(md);
+      setReportHtml(html);
       reportDialogRef.current?.showModal();
     } catch (err) {
       setStatusMsg({ type: 'error', text: err instanceof Error ? err.message : '리포트 생성 실패' });
     }
+  };
+
+  const reportFileBase = `${portfolioName.trim().replace(/[\\/:*?"<>|\s]+/g, '_') || 'portfolio'}_계획서`;
+
+  const downloadHtmlFile = () => {
+    const blob = new Blob([reportHtml], { type: 'text/html;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `${reportFileBase}.html`;
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
+  // Prints only the plan (not the app) — the browser's print dialog offers "Save as PDF".
+  const printReportAsPdf = () => {
+    const win = reportFrameRef.current?.contentWindow;
+    if (!win) return;
+    win.focus();
+    win.print();
   };
 
   const downloadMarkdownFile = () => {
@@ -596,7 +620,7 @@ export default function App() {
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `${portfolioName.replace(/\s+/g, '_')}_계획서.md`;
+    a.download = `${reportFileBase}.md`;
     a.click();
     URL.revokeObjectURL(url);
   };
@@ -2831,18 +2855,31 @@ export default function App() {
         <div className="card-title">
           <span id={`${baseId}-report-dlg-title`}>포트폴리오 투자 계획서 미리보기 & 내보내기</span>
           <div className="btn-group">
-            <button type="button" className="btn btn-sm btn-primary" onClick={downloadMarkdownFile}>
-              <Download size={14} /> Markdown(.md) 저장
+            <button type="button" className="btn btn-sm btn-primary" onClick={printReportAsPdf} disabled={!reportHtml}>
+              <Download size={14} /> PDF 저장 / 인쇄
             </button>
-            <button type="button" className="btn btn-sm" onClick={() => window.print()}>
-              PDF / 인쇄
+            <button type="button" className="btn btn-sm" onClick={downloadHtmlFile} disabled={!reportHtml}>
+              HTML 저장
+            </button>
+            <button type="button" className="btn btn-sm" onClick={downloadMarkdownFile}>
+              Markdown 저장
             </button>
             <button type="button" className="btn btn-sm" onClick={() => reportDialogRef.current?.close()}>
               닫기
             </button>
           </div>
         </div>
-        <pre className="report-pre">{reportMarkdown}</pre>
+        <p style={{ margin: '0 0 0.5rem', fontSize: '0.8rem', color: 'var(--text-muted)' }}>
+          PDF 저장: 인쇄 창에서 대상(프린터)을 <strong>PDF로 저장</strong>으로 고르세요. 백테스트·리밸런싱·시뮬레이션은 실행한 것만
+          계획서에 들어갑니다.
+        </p>
+        <iframe
+          ref={reportFrameRef}
+          title="투자 계획서 미리보기"
+          className="report-frame"
+          sandbox="allow-same-origin allow-modals"
+          srcDoc={reportHtml}
+        />
       </dialog>
     </div>
   );
