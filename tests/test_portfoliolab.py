@@ -644,3 +644,30 @@ def test_suitability_is_derived_from_measured_evidence() -> None:
     assert "변동이 작은" in fits2 and "연금저축·ISA·IRP" in fits2 and "지수보다 덜 떨어지는" in fits2
     assert "지수(SPY)만큼" in nots2 and "손실 구간이 길어지면" in nots2  # 30-month recovery
     assert "1~2년 안에" not in nots2  # no 1-year losses in this history
+
+
+def test_yahoo_rate_limit_is_retried_but_other_errors_are_not(monkeypatch) -> None:
+    import pytest
+    from yfinance.exceptions import YFRateLimitError
+
+    from portfoliolab import market
+
+    monkeypatch.setattr(market, "YAHOO_RETRY_DELAYS_S", (0.0, 0.0))
+    calls = {"n": 0}
+
+    def throttled_twice() -> str:
+        calls["n"] += 1
+        if calls["n"] < 3:
+            raise YFRateLimitError()
+        return "ok"
+
+    assert market._with_rate_limit_retry("QQQ", throttled_twice) == "ok" and calls["n"] == 3
+
+    def bad_ticker() -> str:
+        calls["n"] += 1
+        raise ValueError("no data")
+
+    calls["n"] = 0
+    with pytest.raises(ValueError):
+        market._with_rate_limit_retry("ZZZZ", bad_ticker)
+    assert calls["n"] == 1

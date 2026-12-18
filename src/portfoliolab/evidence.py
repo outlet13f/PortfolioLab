@@ -34,6 +34,7 @@ from portfoliolab.suitability import assess
 logger = logging.getLogger(__name__)
 
 EVIDENCE_TTL = timedelta(hours=12)
+EVIDENCE_RETRY_TTL = timedelta(minutes=15)  # when some presets failed (usually Yahoo throttling)
 LOOKBACK_YEARS = 20
 MIN_EXTENSION_DAYS = 365
 HOLDING_YEARS = (1, 3, 5, 10)
@@ -308,6 +309,7 @@ class PresetEvidenceService:
         self._items: list[PresetEvidence] = []
         self._computed_at: datetime | None = None
         self._thread: threading.Thread | None = None
+        self._ttl = EVIDENCE_TTL
 
     def compute_all(self) -> list[PresetEvidence]:
         return [build_preset_evidence(self.market, p, -idx) for idx, p in enumerate(PRESET_PORTFOLIOS, start=1)]
@@ -316,8 +318,12 @@ class PresetEvidenceService:
         try:
             items = self.compute_all()
             with self._lock:
+                # a transient fetch failure must not wipe a preset that was measured before
+                previous = {ev.key: ev for ev in self._items if ev.measured is not None}
+                items = [previous.get(ev.key, ev) if ev.measured is None else ev for ev in items]
                 self._items = items
                 self._computed_at = datetime.now(UTC)
+                self._ttl = EVIDENCE_TTL if all(ev.measured is not None for ev in items) else EVIDENCE_RETRY_TTL
         except Exception:
             logger.exception("preset evidence computation failed")
 
@@ -338,7 +344,7 @@ class PresetEvidenceService:
 
     def get(self) -> PresetEvidenceResponse:
         with self._lock:
-            fresh = self._computed_at is not None and datetime.now(UTC) - self._computed_at < EVIDENCE_TTL
+            fresh = self._computed_at is not None and datetime.now(UTC) - self._computed_at < self._ttl
             running = self._thread is not None and self._thread.is_alive()
             if not fresh and not running:
                 self._thread = threading.Thread(target=self._run, name="preset-evidence", daemon=True)

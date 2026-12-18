@@ -2,12 +2,15 @@ from __future__ import annotations
 
 import logging
 import re
+import time
 import xml.etree.ElementTree as ET
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 
 import httpx
 import pandas as pd
 import yfinance as yf
+from yfinance.exceptions import YFRateLimitError
 
 from portfoliolab.catalog import CURATED_INSTRUMENTS, infer_instrument, normalize_ticker
 from portfoliolab.models import InstrumentInfo
@@ -217,7 +220,10 @@ class MarketDataService:
         """Yahoo's unadjusted close and Adj Close / Close (the cumulative dividend factor) for a KR code."""
         for suffix in (".KS", ".KQ"):
             try:
-                hist = yf.Ticker(f"{code}{suffix}").history(period="max", interval="1d", auto_adjust=False)
+                symbol = f"{code}{suffix}"
+                hist = _with_rate_limit_retry(
+                    symbol, lambda s=symbol: yf.Ticker(s).history(period="max", interval="1d", auto_adjust=False)
+                )
             except Exception as exc:
                 logger.warning("yfinance dividend factor failed for %s%s: %s", code, suffix, exc)
                 continue
@@ -233,8 +239,9 @@ class MarketDataService:
     @staticmethod
     def _fetch_yfinance_daily(symbol: str) -> dict[str, float]:
         try:
-            tk = yf.Ticker(symbol)
-            hist = tk.history(period="15y", interval="1d", auto_adjust=True)
+            hist = _with_rate_limit_retry(
+                symbol, lambda: yf.Ticker(symbol).history(period="15y", interval="1d", auto_adjust=True)
+            )
             if hist is None or hist.empty or "Close" not in hist.columns:
                 return {}
             closes = hist["Close"].dropna()
@@ -251,6 +258,23 @@ class MarketDataService:
 
     def get_instrument_info(self, ticker: str) -> InstrumentInfo:
         return infer_instrument(ticker)
+
+
+YAHOO_RETRY_DELAYS_S = (3.0, 10.0)
+
+
+def _with_rate_limit_retry[T](symbol: str, fetch: Callable[[], T]) -> T:
+    """Yahoo throttles cloud IPs under bursts (e.g. right after a deploy, when every cache is cold).
+    Back off and retry on that error only: an unknown ticker still fails at once."""
+    for delay in (*YAHOO_RETRY_DELAYS_S, None):
+        try:
+            return fetch()
+        except YFRateLimitError:
+            if delay is None:
+                raise
+            logger.warning("Yahoo rate-limited %s; retrying in %.0fs", symbol, delay)
+            time.sleep(delay)
+    raise AssertionError("unreachable")
 
 
 def add_kr_dividends(naver: dict[str, float], yahoo: tuple[pd.Series, pd.Series] | None) -> dict[str, float]:
