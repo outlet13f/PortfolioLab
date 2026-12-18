@@ -36,7 +36,7 @@ class AllocationItem(BaseModel):
 class InvestorProfile(BaseModel):
     goal: Literal["GROWTH", "BALANCED", "RETIREMENT", "DIVIDEND"] = "BALANCED"
     horizon_years: int = Field(10, ge=1, le=50)
-    risk_tolerance: Literal["CONSERVATIVE", "MODERATE", "AGGRESSIVE"] = "MODERATE"
+    risk_tolerance: Literal["CONSERVATIVE", "MODERATE", "AGGRESSIVE", "MAX_RETURN"] = "MODERATE"
     max_drawdown_limit: float = Field(20.0, ge=5.0, le=60.0, description="Acceptable MDD % (positive number)")
     initial_capital: float = Field(10_000_000, ge=0)
     monthly_contribution: float = Field(500_000, ge=0)
@@ -119,7 +119,7 @@ class BacktestResponse(BaseModel):
 
 class OptimizeRequest(BaseModel):
     allocations: list[AllocationItem]
-    method: Literal["EQUAL", "INVERSE_VOL", "MAX_SHARPE", "MIN_VOL"] = "MAX_SHARPE"
+    method: Literal["EQUAL", "INVERSE_VOL", "MAX_SHARPE", "MIN_VOL", "MAX_RETURN"] = "MAX_SHARPE"
     lookback_years: int = Field(5, ge=1, le=15)
     base_currency: CurrencyCode = "KRW"
     locked_tickers: dict[str, float] = Field(default_factory=dict, description="Ticker -> locked % weight")
@@ -255,7 +255,7 @@ class DiscoverRequest(BaseModel):
     query: str = ""
     market_filter: Literal["ALL", "KR", "US", "MIXED"] = "ALL"
     account_filter: Literal["ALL", "GENERAL", "PENSION", "ISA", "IRP"] = "ALL"
-    risk_filter: Literal["ALL", "CONSERVATIVE", "MODERATE", "AGGRESSIVE"] = "ALL"
+    risk_filter: Literal["ALL", "CONSERVATIVE", "MODERATE", "AGGRESSIVE", "MAX_RETURN"] = "ALL"
     goal_filter: Literal["ALL", "GROWTH", "BALANCED", "RETIREMENT", "DIVIDEND"] = "ALL"
     source_filter: Literal["ALL", "CATALOG", "SAVED"] = "ALL"
     sort_by: Literal["MATCH", "DIVIDEND", "LOW_RISK", "EQUITY_HIGH"] = "MATCH"
@@ -272,7 +272,7 @@ class DiscoverPortfolioItem(BaseModel):
     description: str = ""
     tags: list[str] = Field(default_factory=list)
     goal: Literal["GROWTH", "BALANCED", "RETIREMENT", "DIVIDEND"] = "BALANCED"
-    risk_level: Literal["CONSERVATIVE", "MODERATE", "AGGRESSIVE"] = "MODERATE"
+    risk_level: Literal["CONSERVATIVE", "MODERATE", "AGGRESSIVE", "MAX_RETURN"] = "MODERATE"
     market_focus: Literal["KR", "US", "MIXED"] = "US"
     compatible_accounts: list[AccountType] = Field(default_factory=lambda: ["GENERAL"])
     equity_weight_pct: float = 0.0

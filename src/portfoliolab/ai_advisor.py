@@ -277,6 +277,23 @@ class AIAdvisorService:
             )
         )
 
+        anti_overlap_rule = (
+            "\n- 중복 ETF 쪼개기 금지 원칙 (매우 중요): ETF는 그 자체로 이미 수십~수백 종목이 분산된 바스켓입니다. "
+            "따라서 구성 종목이 크게 겹치는 동일 계열 주식 ETF 여러 개(예: S&P500 + 나스닥100 + 미국테크TOP10 동시 편입, 또는 QQQ + 빅테크 개별주 중복 편입)로 "
+            "의미 없이 또 쪼개지 마세요. 서로 상관관계가 다른 자산군(주식·채권·금·리츠 등)끼리만 조합하되 각 자산군 내에서는 대표 ETF 1종목만 깔끔하게 선택하세요."
+        )
+        risk_instruction = (
+            "\n- 특별 지침(수익률 위주 MAX_RETURN): 단기 변동성·낙폭 방어보다 장기 복리 수익률(CAGR) 극대화를 최우선으로 합니다. "
+            + (
+                "퇴직연금 IRP 계좌 규정상 고성장 주식 ETF 단 1종목(70%) + 안전자산 채권 ETF 단 1종목(30%)의 깔끔한 2종 구성으로 제안하세요."
+                if p.account_type == "IRP"
+                else "여러 ETF를 중복으로 쪼개지 말고, ① '단일 고성장 ETF 1종목 100% 올인 안(예: QQQ 100% 또는 381180 100% 또는 133690 100%)'과 "
+                "② (개별주 매수 가능 계좌인 경우) 'ETF를 전혀 섞지 않은 순수 핵심 개별 주도주 3~5종목 직접 집중 안'으로 명확히 구분해 제안하세요."
+            )
+            if p.risk_tolerance == "MAX_RETURN"
+            else ""
+        )
+
         return f"""당신은 한국·미국 주식 및 ETF 자산배분 전문 퀀트 포트폴리오 아키텍트입니다.
 도구(파일 읽기/쓰기/쉘 실행)를 절대 호출하지 말고, 오직 아래 스키마를 따르는 순수 JSON 객체 하나만 한국어로 출력하세요.
 
@@ -295,7 +312,7 @@ class AIAdvisorService:
 
 [시장 제약 조건]
 - 암호화폐나 비상장 예적금은 절대 포함하지 마세요. 오직 한국·미국 상장 주식 및 ETF만 사용합니다.
-- {market_rule}
+- {market_rule}{anti_overlap_rule}{risk_instruction}
 - 각 포트폴리오의 종목 비중(weight) 합계는 정확히 100이 되어야 합니다.
 - 서로 성격이 다른 3가지 맞춤형 포트폴리오 안(예: 목표 최적화안 / 방어·안정 강화안 / 배당 또는 성장 특화안)을 제안하세요.
 
@@ -452,7 +469,187 @@ class AIAdvisorService:
             or any(k in chat_blob for k in ("연금", "isa", "irp", "국내상장", "한국 etf"))
         )
         wants_div = p.goal == "DIVIDEND" or p.dividend_preference == "HIGH" or "배당" in chat_blob
-        wants_safe = p.risk_tolerance == "CONSERVATIVE" or p.max_drawdown_limit <= 14.0 or "안전" in chat_blob
+        wants_max_return = p.risk_tolerance == "MAX_RETURN" or any(
+            k in chat_blob for k in ("수익률 위주", "수익률 극대화", "최대 수익", "초고수익")
+        )
+        wants_safe = (not wants_max_return) and (
+            p.risk_tolerance == "CONSERVATIVE" or p.max_drawdown_limit <= 14.0 or "안전" in chat_blob
+        )
+
+        if wants_max_return:
+            if kr_mode:
+                if p.account_type == "IRP":
+                    prop_irp1 = PortfolioProposal(
+                        title="IRP 70/30 빅테크 단일 ETF + 미국채 2종 집중",
+                        style_tag="IRP 수익률 극대화",
+                        summary="중복 ETF 분할 없이 위험자산 70% 한도를 미국테크TOP10 단일 ETF 1종목에 몰아주고 의무 안전자산 30%는 미국채 1종목으로 맞춥니다.",
+                        rebalance_freq="QUARTERLY",
+                        benchmark="360750",
+                        allocations=[
+                            enrich_allocation(AllocationItem(ticker="381180", weight=70, rationale="위험자산 70% 한도 전액을 미국 빅테크 TOP10 단일 ETF에 집중")),
+                            enrich_allocation(AllocationItem(ticker="305080", weight=30, rationale="IRP 의무 안전자산 30% — 달러 노출 미국채 10년")),
+                        ],
+                        key_risks=["빅테크 조정기에 위험자산 구간의 변동성이 크게 나타날 수 있음"],
+                    )
+                    prop_irp2 = PortfolioProposal(
+                        title="IRP 70/30 나스닥100 단일 ETF + 미국채 2종 집중",
+                        style_tag="IRP 나스닥 원픽",
+                        summary="위험자산 70% 전액을 나스닥100 ETF 단 1종목으로 채우고 안전자산 30%는 국고채 10년물 단 1종목으로 단순화합니다.",
+                        rebalance_freq="QUARTERLY",
+                        benchmark="360750",
+                        allocations=[
+                            enrich_allocation(AllocationItem(ticker="133690", weight=70, rationale="위험자산 70% 전액 나스닥100 단일 ETF 집중")),
+                            enrich_allocation(AllocationItem(ticker="365780", weight=30, rationale="IRP 의무 안전자산 30% — 한국 국고채 10년")),
+                        ],
+                        key_risks=["금리 급등기에 성장주와 채권이 단기 동반 조정받을 수 있음"],
+                    )
+                    prop_irp3 = PortfolioProposal(
+                        title="IRP 70/30 S&P500 단일 ETF + 금리파킹 2종",
+                        style_tag="IRP 정통 지수 집중",
+                        summary="미국 S&P500 단일 ETF 70%와 채권 변동성이 전혀 없는 CD금리 파킹 ETF 30% 딱 두 종목으로 운용합니다.",
+                        rebalance_freq="YEARLY",
+                        benchmark="360750",
+                        allocations=[
+                            enrich_allocation(AllocationItem(ticker="360750", weight=70, rationale="미국 S&P500 단일 ETF 70% 정통 성장")),
+                            enrich_allocation(AllocationItem(ticker="459580", weight=30, rationale="원금 손실 없는 CD금리 복리 파킹 + 폭락장 리밸런싱 실탄")),
+                        ],
+                        key_risks=["빅테크 집중형 대비 상승장 폭발력은 다소 완만함"],
+                    )
+                    return AIDesignResponse(
+                        provider_used="정량 규칙 아키텍트 (Offline Fallback)",
+                        advisor_commentary="퇴직연금 IRP 규정을 지키면서 겹치는 ETF를 여러 개로 쪼개지 않고, 고성장 ETF 1종(70%) + 안전자산 ETF 1종(30%)의 심플 2종 고수익 전략을 설계했습니다.",
+                        follow_up_questions=[
+                            "위험자산 70% 단일 종목으로 빅테크 10종 압축(381180)과 나스닥 100(133690) 중 어느 쪽을 선호하시나요?",
+                        ],
+                        proposals=[prop_irp1, prop_irp2, prop_irp3],
+                    )
+
+                prop_kr_single1 = PortfolioProposal(
+                    title="TIGER 미국테크TOP10 단일 ETF 100% 올인",
+                    style_tag="단일 ETF 100% 원픽",
+                    summary="이미 미국 핵심 빅테크 10종목으로 구성된 ETF이므로, 나스닥·S&P500과 겹치게 또 쪼개지 않고 단 1종목에 100% 집중합니다.",
+                    rebalance_freq="NONE",
+                    benchmark="360750",
+                    allocations=[
+                        enrich_allocation(AllocationItem(ticker="381180", weight=100, rationale="중복 ETF 분할 없이 미국 빅테크 TOP10 단일 ETF 100% 집중")),
+                    ],
+                    key_risks=["기술주 약세장에서 -35~40% 이상의 낙폭을 감내해야 함"],
+                )
+                prop_kr_single2 = PortfolioProposal(
+                    title="TIGER 미국나스닥100 단일 ETF 100% 올인",
+                    style_tag="단일 지수 ETF 100%",
+                    summary="100개 혁신 기업으로 이미 분산된 나스닥 100 ETF 단 1종목만 리밸런싱 비용 없이 순수 적립하여 장기 복리를 극대화합니다.",
+                    rebalance_freq="NONE",
+                    benchmark="360750",
+                    allocations=[
+                        enrich_allocation(AllocationItem(ticker="133690", weight=100, rationale="나스닥 100 단일 ETF 100% 장기 적립")),
+                    ],
+                    key_risks=["미국 성장주 전반 조정 시 단기 방어 자산이 없음"],
+                )
+                if p.account_type == "PENSION":
+                    prop_kr_3 = PortfolioProposal(
+                        title="나스닥100 단일 ETF 90% + 미국채 실탄 10% (2종)",
+                        style_tag="고성장 + 폭락장 실탄",
+                        summary="주식 슬리브는 나스닥100 ETF 1종목으로 통일하고, 자산군이 완전히 다른 미국채 10%만 폭락장 저가매수 실탄으로 둡니다.",
+                        rebalance_freq="YEARLY",
+                        benchmark="360750",
+                        allocations=[
+                            enrich_allocation(AllocationItem(ticker="133690", weight=90, rationale="주식 자산은 중복 없이 나스닥100 1종목 집중")),
+                            enrich_allocation(AllocationItem(ticker="305080", weight=10, rationale="증시 폭락 시 달러 강세 활용 저가매수 재원")),
+                        ],
+                        key_risks=["강세장 직진 구간에서는 100% 주식 대비 수익률이 소폭 낮을 수 있음"],
+                    )
+                else:
+                    prop_kr_3 = PortfolioProposal(
+                        title="국내 반도체·수출 주도 개별주 3선 직접 집중 (ETF 0%)",
+                        style_tag="순수 개별주 (ETF 없음)",
+                        summary="ETF를 아예 쓰지 않고 국내 글로벌 메모리 반도체·모빌리티 핵심 대표주 3종목만 직접 보유해 승부합니다.",
+                        rebalance_freq="YEARLY",
+                        benchmark="069500",
+                        allocations=[
+                            enrich_allocation(AllocationItem(ticker="000660", weight=45, rationale="SK하이닉스 — AI HBM 메모리 반도체 핵심 성장주")),
+                            enrich_allocation(AllocationItem(ticker="005930", weight=35, rationale="삼성전자 — 글로벌 반도체·IT 대표주")),
+                            enrich_allocation(AllocationItem(ticker="005380", weight=20, rationale="현대차 — 글로벌 모빌리티 수출·주주환원")),
+                        ],
+                        key_risks=["반도체 업황 사이클에 따른 높은 실적·주가 변동성"],
+                    )
+                return AIDesignResponse(
+                    provider_used="정량 규칙 아키텍트 (Offline Fallback)",
+                    advisor_commentary=(
+                        "이미 분산된 ETF를 여러 개로 또 쪼개는 중복 구성을 배제하고, "
+                        "'단일 고성장 ETF 1종목 100% 올인 전략'과 '순수 개별 주도주 집중 전략'으로 명확히 구분해 백테스트를 완료했습니다."
+                    ),
+                    follow_up_questions=[
+                        "심플하게 단일 ETF 1종목(미국테크TOP10 또는 나스닥100) 100% 적립이 좋으신가요, 아니면 ETF 없는 순수 개별주 직접 투자가 좋으신가요?",
+                    ],
+                    proposals=[prop_kr_single1, prop_kr_single2, prop_kr_3],
+                )
+
+            # US / Mixed MAX_RETURN: Pure Direct Stocks (ETF 0%) vs Single ETF 100%
+            prop_us1 = PortfolioProposal(
+                title="미국 AI·빅테크 순수 개별주 4선 집중 (ETF 0%)",
+                style_tag="순수 개별주 (ETF 없음)",
+                summary="ETF와 섞어 이중 분산하지 않고, 운용보수 없이 엔비디아·마이크로소프트·알파벳·아마존 핵심 AI 주도주 4종목만 직접 보유합니다.",
+                rebalance_freq="YEARLY",
+                benchmark="QQQ",
+                allocations=[
+                    enrich_allocation(AllocationItem(ticker="NVDA", weight=30, rationale="AI 인프라·GPU 독보적 성장 엔진 (개별주 직접 보유)")),
+                    enrich_allocation(AllocationItem(ticker="MSFT", weight=25, rationale="엔터프라이즈 AI·클라우드 핵심 플랫폼")),
+                    enrich_allocation(AllocationItem(ticker="GOOGL", weight=25, rationale="검색·클라우드·AI 풀스택 빅테크")),
+                    enrich_allocation(AllocationItem(ticker="AMZN", weight=20, rationale="AWS 클라우드 및 이커머스 이익 성장")),
+                ],
+                key_risks=["기술주 약세장에서 -40% 이상의 낙폭 가능성", "개별 기업 실적 이벤트 변동성"],
+            )
+            prop_us2 = PortfolioProposal(
+                title="미국 QQQ(나스닥 100) 단일 ETF 100% 올인",
+                style_tag="단일 ETF 100% 원픽",
+                summary="이미 100개 혁신 기업으로 구성된 QQQ를 다른 ETF와 겹치게 쪼개지 않고 단 1종목에 100% 집중해 심플하게 장기 복리를 추구합니다.",
+                rebalance_freq="NONE",
+                benchmark="SPY",
+                allocations=[
+                    enrich_allocation(AllocationItem(ticker="QQQ", weight=100, rationale="불필요한 중복 분할 없는 나스닥 100 단일 ETF 100%")),
+                ],
+                key_risks=["미국 기술 성장주 전반 조정 시 단기 완충 자산이 없음"],
+            )
+            if p.market_preference == "MIXED":
+                prop_us3 = PortfolioProposal(
+                    title="한·미 AI·반도체 순수 개별 주도주 4선 (ETF 0%)",
+                    style_tag="한·미 순수 개별주",
+                    summary="ETF 없이 글로벌 AI 밸류체인의 핵심인 미국 빅테크 3종목과 한국 HBM 메모리 리더 SK하이닉스만 직접 담습니다.",
+                    rebalance_freq="YEARLY",
+                    benchmark="QQQ",
+                    allocations=[
+                        enrich_allocation(AllocationItem(ticker="NVDA", weight=30, rationale="글로벌 AI GPU 설계 리더")),
+                        enrich_allocation(AllocationItem(ticker="000660", weight=25, rationale="SK하이닉스 — AI HBM 메모리 핵심 파트너")),
+                        enrich_allocation(AllocationItem(ticker="MSFT", weight=25, rationale="글로벌 AI 클라우드 플랫폼")),
+                        enrich_allocation(AllocationItem(ticker="GOOGL", weight=20, rationale="AI 모델·인프라·검색 캐시카우")),
+                    ],
+                    key_risks=["AI·반도체 섹터 사이클 집중에 따른 높은 변동성"],
+                )
+            else:
+                prop_us3 = PortfolioProposal(
+                    title="나스닥 단일 ETF(85%) + 장기국채(15%) 심플 2종 바벨",
+                    style_tag="자산군 분리 2종 바벨",
+                    summary="주식은 QQQ 단 1종목으로 통일하고, 주식과 역상관인 미국 장기국채(TLT) 단 1종목만 붙여 폭락장 리밸런싱 알파를 노립니다.",
+                    rebalance_freq="QUARTERLY",
+                    benchmark="QQQ",
+                    allocations=[
+                        enrich_allocation(AllocationItem(ticker="QQQ", weight=85, rationale="주식 자산 단일 ETF 집중")),
+                        enrich_allocation(AllocationItem(ticker="TLT", weight=15, rationale="경기침체기 역상관 급등 → QQQ 저가매수 재원")),
+                    ],
+                    key_risks=["인플레이션·금리 급등기에 주식·채권 동반 조정 가능성"],
+                )
+            return AIDesignResponse(
+                provider_used="정량 규칙 아키텍트 (Offline Fallback)",
+                advisor_commentary=(
+                    "ETF 위에 비슷한 ETF를 또 쪼개 담는 중복 구성을 제거하고, "
+                    "'ETF 없는 순수 개별 주도주 직접 집중안'과 '단일 고성장 ETF 100% 올인안'으로 깔끔하게 설계했습니다."
+                ),
+                follow_up_questions=[
+                    "ETF 보수 없이 핵심 기업 4개만 직접 들고 가는 '순수 개별주 집중'과, 알아서 시총 상위 기술주를 교체해 주는 'QQQ 단일 ETF 100%' 중 어느 쪽이 더 끌리시나요?",
+                ],
+                proposals=[prop_us1, prop_us2, prop_us3],
+            )
 
         # Determine core equity weight from risk profile & MDD budget
         base_eq = 70 if p.risk_tolerance == "AGGRESSIVE" else (55 if p.risk_tolerance == "MODERATE" else 35)

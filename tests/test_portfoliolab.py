@@ -420,3 +420,123 @@ def test_kr_dividend_adjustment_only_for_price_only_series() -> None:
     etf = {"2024-01-02": 95.0, "2024-01-03": 95.0, "2024-01-04": 100.0}
     assert add_kr_dividends(etf, (yahoo_raw, factor)) == etf
     assert add_kr_dividends(etf, None) == etf
+
+
+def test_max_return_risk_tolerance_across_discover_ai_and_optimizer(tmp_path: Path) -> None:
+    app = create_app(db_path=tmp_path / "test.db")
+    client = TestClient(app)
+    _seed_synthetic_market(client)
+    storage = app.state.storage
+    dates = pd.date_range("2021-01-04", periods=800, freq="B")
+    storage.save_cached_prices(
+        "381180",
+        {dt.strftime("%Y-%m-%d"): round(10000.0 * (1.0008**i), 2) for i, dt in enumerate(dates)},
+    )
+    storage.save_cached_prices(
+        "NVDA",
+        {dt.strftime("%Y-%m-%d"): round(20.0 * (1.001**i), 2) for i, dt in enumerate(dates)},
+    )
+    storage.save_cached_prices(
+        "MSFT",
+        {dt.strftime("%Y-%m-%d"): round(220.0 * (1.0006**i), 2) for i, dt in enumerate(dates)},
+    )
+    storage.save_cached_prices(
+        "GOOGL",
+        {dt.strftime("%Y-%m-%d"): round(100.0 * (1.0006**i), 2) for i, dt in enumerate(dates)},
+    )
+    storage.save_cached_prices(
+        "AMZN",
+        {dt.strftime("%Y-%m-%d"): round(130.0 * (1.0005**i), 2) for i, dt in enumerate(dates)},
+    )
+
+    # 1. Discovery filter & recommendation for MAX_RETURN (no overlapping ETF soup)
+    disc = client.post(
+        "/api/portfolios/discover",
+        json={
+            "risk_filter": "MAX_RETURN",
+            "profile": {
+                "goal": "GROWTH",
+                "risk_tolerance": "MAX_RETURN",
+                "max_drawdown_limit": 42,
+                "account_type": "PENSION",
+                "market_preference": "KR_ONLY",
+            },
+        },
+    )
+    assert disc.status_code == 200
+    disc_body = disc.json()
+    assert disc_body["total_count"] == 4
+    top_pick = disc_body["top_recommendations"][0]
+    assert top_pick["risk_level"] == "MAX_RETURN"
+    # Single-ETF all-in: 1 ETF at 100% without redundant multi-ETF splitting
+    assert len(top_pick["allocations"]) == 1
+    assert top_pick["allocations"][0]["weight"] == 100.0
+
+    # 2. AI rule-based design for MAX_RETURN: single-ETF 100% or pure direct stocks (no QQQ+NVDA overlap)
+    storage.save_cached_prices(
+        "000660",
+        {dt.strftime("%Y-%m-%d"): round(120000.0 * (1.0007**i), 2) for i, dt in enumerate(dates)},
+    )
+    storage.save_cached_prices(
+        "005930",
+        {dt.strftime("%Y-%m-%d"): round(65000.0 * (1.0004**i), 2) for i, dt in enumerate(dates)},
+    )
+    storage.save_cached_prices(
+        "005380",
+        {dt.strftime("%Y-%m-%d"): round(200000.0 * (1.0005**i), 2) for i, dt in enumerate(dates)},
+    )
+    ai_kr = client.post(
+        "/api/ai/design",
+        json={
+            "profile": {
+                "goal": "GROWTH",
+                "risk_tolerance": "MAX_RETURN",
+                "max_drawdown_limit": 40,
+                "account_type": "ISA",
+                "market_preference": "KR_ONLY",
+            },
+            "provider": "rule",
+        },
+    )
+    assert ai_kr.status_code == 200
+    kr_props = ai_kr.json()["proposals"]
+    assert len(kr_props[0]["allocations"]) == 1 and kr_props[0]["allocations"][0]["weight"] == 100.0
+    assert {a["ticker"] for a in kr_props[2]["allocations"]} == {"000660", "005930", "005380"}
+
+    ai_us = client.post(
+        "/api/ai/design",
+        json={
+            "profile": {
+                "goal": "GROWTH",
+                "risk_tolerance": "MAX_RETURN",
+                "max_drawdown_limit": 45,
+                "account_type": "GENERAL",
+                "market_preference": "US_ONLY",
+            },
+            "provider": "rule",
+        },
+    )
+    assert ai_us.status_code == 200
+    us_props = ai_us.json()["proposals"]
+    # Proposal 1: pure individual stocks (no QQQ mixed in); Proposal 2: QQQ 100% single ETF
+    assert "QQQ" not in {a["ticker"] for a in us_props[0]["allocations"]}
+    assert len(us_props[1]["allocations"]) == 1 and us_props[1]["allocations"][0]["ticker"] == "QQQ"
+
+    # 3. MAX_RETURN weight optimizer tilts toward highest-drift asset
+    opt_resp = client.post(
+        "/api/optimize",
+        json={
+            "allocations": [
+                {"ticker": "NVDA", "weight": 33.3},
+                {"ticker": "IEF", "weight": 33.3},
+                {"ticker": "SGOV", "weight": 33.4},
+            ],
+            "method": "MAX_RETURN",
+            "lookback_years": 3,
+            "base_currency": "USD",
+        },
+    )
+    assert opt_resp.status_code == 200
+    opt_weights = {a["ticker"]: a["weight"] for a in opt_resp.json()}
+    assert opt_weights["NVDA"] > opt_weights["IEF"]
+    assert opt_weights["NVDA"] > opt_weights["SGOV"]

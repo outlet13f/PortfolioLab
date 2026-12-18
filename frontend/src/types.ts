@@ -37,7 +37,7 @@ export interface AllocationItem {
 export interface InvestorProfile {
   goal: 'GROWTH' | 'BALANCED' | 'RETIREMENT' | 'DIVIDEND';
   horizon_years: number;
-  risk_tolerance: 'CONSERVATIVE' | 'MODERATE' | 'AGGRESSIVE';
+  risk_tolerance: 'CONSERVATIVE' | 'MODERATE' | 'AGGRESSIVE' | 'MAX_RETURN';
   max_drawdown_limit: number;
   initial_capital: number;
   monthly_contribution: number;
@@ -213,7 +213,7 @@ export interface DiscoverPortfolioItem {
   description: string;
   tags: string[];
   goal: 'GROWTH' | 'BALANCED' | 'RETIREMENT' | 'DIVIDEND';
-  risk_level: 'CONSERVATIVE' | 'MODERATE' | 'AGGRESSIVE';
+  risk_level: 'CONSERVATIVE' | 'MODERATE' | 'AGGRESSIVE' | 'MAX_RETURN';
   market_focus: 'KR' | 'US' | 'MIXED';
   compatible_accounts: AccountType[];
   equity_weight_pct: number;

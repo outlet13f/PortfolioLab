@@ -501,6 +501,10 @@ class QuantEngine:
                 if req.method == "MIN_VOL":
                     def obj(w: np.ndarray) -> float:
                         return float(w.T @ cov_ann @ w)
+                elif req.method == "MAX_RETURN":
+                    def obj(w: np.ndarray) -> float:
+                        # Maximize annualized return with a tiny variance tie-breaker
+                        return -float(np.dot(w, mean_ann)) + 1e-4 * float(w.T @ cov_ann @ w)
                 else:  # MAX_SHARPE
                     def obj(w: np.ndarray) -> float:
                         port_ret = float(np.dot(w, mean_ann))

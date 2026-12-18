@@ -49,7 +49,7 @@ export const api = {
     query: string;
     market_filter: 'ALL' | 'KR' | 'US' | 'MIXED';
     account_filter: 'ALL' | 'GENERAL' | 'PENSION' | 'ISA' | 'IRP';
-    risk_filter: 'ALL' | 'CONSERVATIVE' | 'MODERATE' | 'AGGRESSIVE';
+    risk_filter: 'ALL' | 'CONSERVATIVE' | 'MODERATE' | 'AGGRESSIVE' | 'MAX_RETURN';
     goal_filter: 'ALL' | 'GROWTH' | 'BALANCED' | 'RETIREMENT' | 'DIVIDEND';
     source_filter: 'ALL' | 'CATALOG' | 'SAVED';
     sort_by: 'MATCH' | 'DIVIDEND' | 'LOW_RISK' | 'EQUITY_HIGH';
@@ -110,7 +110,7 @@ export const api = {
 
   optimizeWeights: (payload: {
     allocations: AllocationItem[];
-    method: 'EQUAL' | 'INVERSE_VOL' | 'MAX_SHARPE' | 'MIN_VOL';
+    method: 'EQUAL' | 'INVERSE_VOL' | 'MAX_SHARPE' | 'MIN_VOL' | 'MAX_RETURN';
     lookback_years: number;
     base_currency: CurrencyCode;
     locked_tickers: Record<string, number>;

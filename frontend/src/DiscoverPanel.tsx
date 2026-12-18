@@ -13,6 +13,9 @@ import type {
 } from './types';
 
 const QUICK_TAGS = [
+  '수익률위주',
+  '단일ETF올인',
+  '순수개별주',
   '연금저축',
   'IRP필수규정',
   'ISA',
@@ -36,6 +39,7 @@ const RISK_LABEL: Record<string, string> = {
   CONSERVATIVE: '안정형',
   MODERATE: '균형형',
   AGGRESSIVE: '공격성장형',
+  MAX_RETURN: '수익률위주(초고수익)',
 };
 
 interface DiscoverPanelProps {
@@ -73,7 +77,7 @@ export function DiscoverPanel({
   const [query, setQuery] = useState('');
   const [marketFilter, setMarketFilter] = useState<'ALL' | 'KR' | 'US' | 'MIXED'>('ALL');
   const [accountFilter, setAccountFilter] = useState<'ALL' | 'GENERAL' | 'PENSION' | 'ISA' | 'IRP'>('ALL');
-  const [riskFilter, setRiskFilter] = useState<'ALL' | 'CONSERVATIVE' | 'MODERATE' | 'AGGRESSIVE'>('ALL');
+  const [riskFilter, setRiskFilter] = useState<'ALL' | 'CONSERVATIVE' | 'MODERATE' | 'AGGRESSIVE' | 'MAX_RETURN'>('ALL');
   const [goalFilter, setGoalFilter] = useState<'ALL' | 'GROWTH' | 'BALANCED' | 'RETIREMENT' | 'DIVIDEND'>('ALL');
   const [sourceFilter, setSourceFilter] = useState<'ALL' | 'CATALOG' | 'SAVED'>('ALL');
   const [sortBy, setSortBy] = useState<'MATCH' | 'DIVIDEND' | 'LOW_RISK' | 'EQUITY_HIGH'>('MATCH');
@@ -300,16 +304,23 @@ export function DiscoverPanel({
             <select
               id={`${id}-rec-risk`}
               value={profile.risk_tolerance}
-              onChange={(e) =>
+              onChange={(e) => {
+                const nextRisk = e.target.value as InvestorProfile['risk_tolerance'];
                 onUpdateProfile({
                   ...profile,
-                  risk_tolerance: e.target.value as InvestorProfile['risk_tolerance'],
-                })
-              }
+                  risk_tolerance: nextRisk,
+                  goal: nextRisk === 'MAX_RETURN' && profile.goal === 'BALANCED' ? 'GROWTH' : profile.goal,
+                  max_drawdown_limit:
+                    nextRisk === 'MAX_RETURN'
+                      ? Math.max(profile.max_drawdown_limit, 40)
+                      : profile.max_drawdown_limit,
+                });
+              }}
             >
               <option value="CONSERVATIVE">안정형 (방어 최우선)</option>
               <option value="MODERATE">중립·균형형</option>
               <option value="AGGRESSIVE">적극 성장형</option>
+              <option value="MAX_RETURN">수익률 위주 (초고수익 집중)</option>
             </select>
           </div>
 
@@ -460,6 +471,7 @@ export function DiscoverPanel({
                 <option value="CONSERVATIVE">안정형</option>
                 <option value="MODERATE">균형형</option>
                 <option value="AGGRESSIVE">공격성장형</option>
+                <option value="MAX_RETURN">수익률 위주 (초고수익)</option>
               </select>
             </div>
 
@@ -490,7 +502,7 @@ export function DiscoverPanel({
                 onChange={(e) => setSourceFilter(e.target.value as typeof sourceFilter)}
               >
                 <option value="ALL">추천 전략 + 내 저장 목록</option>
-                <option value="CATALOG">추천 전략 라이브러리 (14종)</option>
+                <option value="CATALOG">추천 전략 라이브러리 (18종)</option>
                 <option value="SAVED">내 저장 포트폴리오만</option>
               </select>
             </div>

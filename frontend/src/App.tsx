@@ -459,7 +459,7 @@ export default function App() {
     });
   };
 
-  const handleOptimize = async (method: 'EQUAL' | 'INVERSE_VOL' | 'MAX_SHARPE' | 'MIN_VOL') => {
+  const handleOptimize = async (method: 'EQUAL' | 'INVERSE_VOL' | 'MAX_SHARPE' | 'MIN_VOL' | 'MAX_RETURN') => {
     if (allocations.length === 0) return;
     setBtLoading(true);
     try {
@@ -1011,6 +1011,7 @@ export default function App() {
                         ['CONSERVATIVE', '안정형'],
                         ['MODERATE', '중립·균형형'],
                         ['AGGRESSIVE', '적극 성장형'],
+                        ['MAX_RETURN', '수익률 위주 (초고수익)'],
                       ] as const
                     ).map(([val, label]) => (
                       <label key={val} className="radio-item">
@@ -1019,7 +1020,17 @@ export default function App() {
                           name="risk_tolerance"
                           value={val}
                           checked={profile.risk_tolerance === val}
-                          onChange={() => setProfile({ ...profile, risk_tolerance: val })}
+                          onChange={() =>
+                            setProfile({
+                              ...profile,
+                              risk_tolerance: val,
+                              goal: val === 'MAX_RETURN' && profile.goal === 'BALANCED' ? 'GROWTH' : profile.goal,
+                              max_drawdown_limit:
+                                val === 'MAX_RETURN'
+                                  ? Math.max(profile.max_drawdown_limit, 40)
+                                  : profile.max_drawdown_limit,
+                            })
+                          }
                         />
                         {label}
                       </label>
@@ -1564,6 +1575,9 @@ export default function App() {
                 </button>
                 <button type="button" className="btn btn-sm" onClick={() => handleOptimize('MAX_SHARPE')}>
                   최대 샤프
+                </button>
+                <button type="button" className="btn btn-sm" onClick={() => handleOptimize('MAX_RETURN')}>
+                  최대 수익률
                 </button>
               </div>
 

@@ -117,14 +117,35 @@ def _score_recommendation(
 
     # 4. Risk tolerance & MDD budget
     if item.risk_level == profile.risk_tolerance:
-        score += 10
-        risk_map = {"CONSERVATIVE": "안정형 위험성향 부합", "MODERATE": "중립·균형 위험성향 부합", "AGGRESSIVE": "적극 성장 성향 부합"}
+        score += 16 if profile.risk_tolerance == "MAX_RETURN" else 10
+        risk_map = {
+            "CONSERVATIVE": "안정형 위험성향 부합",
+            "MODERATE": "중립·균형 위험성향 부합",
+            "AGGRESSIVE": "적극 성장 성향 부합",
+            "MAX_RETURN": "수익률 위주(초고수익) 성향 부합",
+        }
         reasons.append(risk_map[item.risk_level])
+    elif profile.risk_tolerance == "MAX_RETURN" and item.risk_level == "AGGRESSIVE":
+        score -= 4
+    elif profile.risk_tolerance == "AGGRESSIVE" and item.risk_level == "MAX_RETURN":
+        score -= 4
     elif (
-        (profile.risk_tolerance == "CONSERVATIVE" and item.risk_level == "AGGRESSIVE")
-        or (profile.risk_tolerance == "AGGRESSIVE" and item.risk_level == "CONSERVATIVE")
+        (profile.risk_tolerance == "CONSERVATIVE" and item.risk_level in ("AGGRESSIVE", "MAX_RETURN"))
+        or (profile.risk_tolerance in ("AGGRESSIVE", "MAX_RETURN") and item.risk_level == "CONSERVATIVE")
     ):
-        score -= 14
+        score -= 20 if profile.risk_tolerance == "MAX_RETURN" or item.risk_level == "MAX_RETURN" else 14
+    elif profile.risk_tolerance == "MAX_RETURN" and item.risk_level == "MODERATE":
+        score -= 8
+
+    if profile.risk_tolerance == "MAX_RETURN":
+        if item.equity_weight_pct >= 95:
+            score += 9
+            reasons.append(f"고수익 성장자산 100% 집중 (주식 {item.equity_weight_pct:.0f}%)")
+        elif item.equity_weight_pct >= 80:
+            score += 3
+            reasons.append(f"고수익 성장자산 중심 (주식 {item.equity_weight_pct:.0f}%)")
+        elif item.equity_weight_pct < 60:
+            score -= 12
 
     if item.mdd_pct <= profile.max_drawdown_limit + 1.0:
         score += 8
@@ -136,7 +157,8 @@ def _score_recommendation(
             )
     else:
         over = item.mdd_pct - profile.max_drawdown_limit
-        score -= min(18.0, over * 1.2)
+        mdd_penalty_mult = 0.45 if profile.risk_tolerance == "MAX_RETURN" else 1.2
+        score -= min(10.0 if profile.risk_tolerance == "MAX_RETURN" else 18.0, over * mdd_penalty_mult)
 
     # 5. Dividend preference
     if profile.dividend_preference == "HIGH" and item.est_dividend_yield_pct >= 2.8:
@@ -222,7 +244,11 @@ class PortfolioDiscoveryService:
     ) -> DiscoverPortfolioItem:
         allocs = [enrich_allocation(a) for a in sp.allocations]
         eq_w, safe_w, est_div, m_focus, accounts = _analyze_allocations(allocs)
-        risk_lvl = "CONSERVATIVE" if eq_w <= 40 else ("MODERATE" if eq_w <= 72 else "AGGRESSIVE")
+        risk_lvl = (
+            "CONSERVATIVE"
+            if eq_w <= 40
+            else ("MODERATE" if eq_w <= 72 else ("AGGRESSIVE" if eq_w < 92 else "MAX_RETURN"))
+        )
         goal_guess = "DIVIDEND" if est_div >= 3.2 else ("GROWTH" if eq_w >= 75 else "BALANCED")
         mdd_guess = round(6.0 + eq_w * 0.25, 1)
 
@@ -256,10 +282,19 @@ class PortfolioDiscoveryService:
     def discover(self, req: DiscoverRequest) -> DiscoverResponse:
         all_items = self._build_all_items(req.profile, req.holdings)
 
-        # Top 3 personalized recommendations from catalog (sorted strictly by match_score)
+        def _match_sort_key(x: DiscoverPortfolioItem) -> tuple:
+            exact_risk = 1 if x.risk_level == req.profile.risk_tolerance else 0
+            secondary = (
+                x.equity_weight_pct
+                if req.profile.risk_tolerance in ("MAX_RETURN", "AGGRESSIVE") or req.profile.goal == "GROWTH"
+                else x.est_dividend_yield_pct
+            )
+            return (-x.match_score, -exact_risk, -secondary)
+
+        # Top 3 personalized recommendations from catalog (sorted strictly by match_score & profile tie-breaker)
         catalog_ranked = sorted(
             [i for i in all_items if i.source == "CATALOG"],
-            key=lambda x: (-x.match_score, -x.est_dividend_yield_pct),
+            key=_match_sort_key,
         )
         top_recs = catalog_ranked[:3]
 
@@ -301,7 +336,7 @@ class PortfolioDiscoveryService:
         elif req.sort_by == "EQUITY_HIGH":
             filtered.sort(key=lambda x: (-x.equity_weight_pct, -x.match_score))
         else:  # MATCH
-            filtered.sort(key=lambda x: (-x.match_score, -x.est_dividend_yield_pct))
+            filtered.sort(key=_match_sort_key)
 
         return DiscoverResponse(
             total_count=len(filtered),
