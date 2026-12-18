@@ -67,6 +67,19 @@ cd frontend && npm install && npm run build && cd ..
 - `GEMINI_API_KEY` Secret: 클라우드에서 AI 설계를 Gemini API로 실행합니다. 없으면 내장 정량 규칙 엔진이 자동으로 동작합니다.
 - Persistent Storage: 켜면 `/data/portfoliolab.db`에 저장 목록과 시세 캐시가 유지됩니다. 끄면 재시작할 때 초기화됩니다.
 
+## Render 무료 배포
+
+같은 `Dockerfile`과 `render.yaml` Blueprint로 Render 무료 Web Service에 배포할 수 있습니다. 포트는 Render가 넣어 주는 `PORT`를 따릅니다.
+
+1. [dashboard.render.com](https://dashboard.render.com)에 GitHub 계정으로 로그인합니다.
+2. **New → Blueprint**에서 이 저장소를 연결하면 `render.yaml`대로 `portfoliolab` 서비스가 만들어집니다.
+3. 입력 창에 `GEMINI_API_KEY`를 넣습니다. 비워 두면 내장 정량 규칙 엔진이 동작합니다.
+4. 이후 `main` 브랜치에 push할 때마다 자동으로 다시 배포됩니다. 헬스 체크 경로는 `/api/health`입니다.
+
+**무료 플랜 참고**
+- 15분 동안 요청이 없으면 잠들고, 다음 접속 때 깨어나는 데 30~60초 정도 걸립니다.
+- 디스크가 유지되지 않아 저장 목록과 시세 캐시는 재배포하거나 재시작하면 초기화됩니다.
+
 ## 테스트 및 코드 검사
 
 ```bash
