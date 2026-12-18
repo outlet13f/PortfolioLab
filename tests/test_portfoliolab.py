@@ -299,3 +299,62 @@ def test_portfolio_discovery_search_and_recommendation(tmp_path: Path) -> None:
     schd_resp = client.post("/api/portfolios/discover", json={"query": "SCHD"})
     assert schd_resp.status_code == 200
     assert schd_resp.json()["total_count"] >= 2
+
+
+def test_preset_evidence_stress_and_proxy_extension(tmp_path: Path) -> None:
+    from portfoliolab.evidence import (
+        STRESS_WINDOWS,
+        PresetEvidenceService,
+        build_preset_evidence,
+        splice_proxy,
+        stress_results,
+    )
+
+    # splice: proxy history is scaled to meet the real series on its first day
+    real = pd.Series([200.0, 210.0], index=pd.to_datetime(["2020-01-03", "2020-01-06"]))
+    proxy = pd.Series([50.0, 75.0, 100.0], index=pd.to_datetime(["2020-01-01", "2020-01-02", "2020-01-03"]))
+    spliced = splice_proxy(real, proxy)
+    assert spliced.tolist() == [100.0, 150.0, 200.0, 210.0]
+
+    # stress: a 20% fall inside the COVID window, recovered about two months after the trough
+    dates = pd.bdate_range("2019-06-03", "2020-12-31")
+    twr = np.ones(len(dates))
+    s = pd.Series(twr, index=dates)
+    s[(s.index >= "2020-03-02") & (s.index <= "2020-05-22")] = 0.8
+    s[s.index >= "2020-05-25"] = 1.05
+    results = {r.key: r for r in stress_results(dates, s.to_numpy(), None)}
+    assert len(results) == len(STRESS_WINDOWS)
+    assert results["COVID2020"].covered and results["COVID2020"].portfolio_drawdown_pct == -20.0
+    assert results["COVID2020"].recovered and 2.0 <= (results["COVID2020"].recovery_months or 0) <= 3.0
+    assert results["2018Q4"].covered is False
+
+    # extension: a short-lived KR ETF (360750) is back-filled from SPY in KRW and the proxy is disclosed
+    app = create_app(db_path=tmp_path / "test.db")
+    client = TestClient(app)
+    _seed_synthetic_market(client)
+    storage = app.state.storage
+    with storage._connect() as conn:
+        conn.execute("DELETE FROM price_cache WHERE ticker = '360750' AND trade_date < '2023-01-02'")
+    preset = {
+        "key": "t",
+        "name": "t",
+        "base_currency": "KRW",
+        "benchmark": "SPY",
+        "rebalance_freq": "QUARTERLY",
+        "expected_mdd_hint": 10.0,
+        "allocations": [{"ticker": "360750", "weight": 60.0}, {"ticker": "IEF", "weight": 40.0}],
+    }
+    ev = build_preset_evidence(app.state.market, preset, -1)
+    assert ev.error is None and ev.measured and ev.measured.start_date >= "2023-01-02"
+    assert ev.limiting_ticker == "360750"
+    assert ev.extended and ev.extended.start_date < "2021-02-01"
+    assert [p.proxy for p in ev.proxies] == ["SPY"]
+
+    # service: first call starts background work, later calls serve the cached result
+    svc = PresetEvidenceService(app.state.market)
+    svc.compute_all = lambda: [ev]  # type: ignore[method-assign]
+    first = svc.get()
+    assert first.status == "computing"
+    svc._thread.join(timeout=5)  # type: ignore[union-attr]
+    second = svc.get()
+    assert second.status == "ready" and second.items[0].key == "t"

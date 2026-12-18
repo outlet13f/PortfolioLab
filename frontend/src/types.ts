@@ -247,3 +247,61 @@ export interface HealthStatus {
   >;
   fx_usdkrw: number;
 }
+
+export interface StressWindowResult {
+  key: string;
+  label: string;
+  start: string;
+  end: string;
+  covered: boolean;
+  portfolio_drawdown_pct: number | null;
+  portfolio_return_pct: number | null;
+  recovery_months: number | null;
+  recovered: boolean | null;
+  benchmark_drawdown_pct: number | null;
+  benchmark_recovery_months: number | null;
+  benchmark_recovered: boolean | null;
+}
+
+export interface EvidenceRun {
+  data_kind: 'MEASURED' | 'EXTENDED';
+  start_date: string;
+  end_date: string;
+  years: number;
+  cagr_pct: number;
+  max_drawdown_pct: number;
+  max_drawdown_date: string;
+  volatility_pct: number;
+  sharpe_ratio: number;
+  worst_year_pct: number | null;
+  benchmark_ticker: string;
+  benchmark_cagr_pct: number | null;
+  benchmark_max_drawdown_pct: number | null;
+  stress: StressWindowResult[];
+}
+
+export interface ProxyNote {
+  ticker: string;
+  proxy: string;
+  quality: 'SAME_INDEX' | 'SIMILAR';
+  note: string;
+}
+
+export interface PresetEvidence {
+  key: string;
+  preset_id: number;
+  name: string;
+  base_currency: CurrencyCode;
+  expected_mdd_hint_pct: number;
+  measured: EvidenceRun | null;
+  extended: EvidenceRun | null;
+  limiting_ticker: string;
+  proxies: ProxyNote[];
+  error: string | null;
+}
+
+export interface PresetEvidenceResponse {
+  status: 'ready' | 'computing';
+  computed_at: string | null;
+  items: PresetEvidence[];
+}

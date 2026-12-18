@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from dataclasses import dataclass
 from datetime import datetime, timedelta
 
 import numpy as np
@@ -24,6 +25,22 @@ from portfoliolab.models import (
 
 TRADING_DAYS_PER_YEAR = 252
 RISK_FREE_RATE = 0.03
+
+
+@dataclass
+class DailyBacktest:
+    alloc_list: list[AllocationItem]
+    target_weights: np.ndarray
+    asset_prices: pd.DataFrame
+    latest_fx: float
+    warnings: list[str]
+    bench_ticker: str
+    port_vals: np.ndarray
+    port_twr: np.ndarray
+    port_metrics: BacktestMetrics
+    bench_vals: np.ndarray | None
+    bench_twr: np.ndarray | None
+    bench_metrics: BacktestMetrics | None
 
 
 class QuantEngine:
@@ -89,7 +106,8 @@ class QuantEngine:
 
         return converted, round(latest_fx, 2), warnings
 
-    def run_backtest(self, req: BacktestRequest) -> BacktestResponse:
+    def compute_daily(self, req: BacktestRequest) -> DailyBacktest:
+        """Run the backtest and keep full daily series (used by the API response and preset evidence)."""
         active_allocs = [enrich_allocation(a) for a in req.allocations if a.weight > 0]
         if not active_allocs:
             raise ValueError("비중이 0보다 큰 종목을 최소 1개 이상 포함해 주세요.")
@@ -176,6 +194,30 @@ class QuantEngine:
                 total_invested=bench_inv,
                 est_div_yield=bench_div,
             )
+
+        return DailyBacktest(
+            alloc_list=alloc_list,
+            target_weights=target_weights,
+            asset_prices=asset_prices,
+            latest_fx=latest_fx,
+            warnings=warnings,
+            bench_ticker=bench_norm if has_bench else "",
+            port_vals=port_vals,
+            port_twr=port_twr,
+            port_metrics=port_metrics,
+            bench_vals=bench_vals,
+            bench_twr=bench_twr,
+            bench_metrics=bench_metrics,
+        )
+
+    def run_backtest(self, req: BacktestRequest) -> BacktestResponse:
+        run = self.compute_daily(req)
+        alloc_list, target_weights, asset_prices = run.alloc_list, run.target_weights, run.asset_prices
+        tickers = [a.ticker for a in alloc_list]
+        port_vals, port_twr, port_metrics = run.port_vals, run.port_twr, run.port_metrics
+        bench_vals, bench_twr, bench_metrics = run.bench_vals, run.bench_twr, run.bench_metrics
+        bench_norm, has_bench = run.bench_ticker, bool(run.bench_ticker)
+        latest_fx, warnings = run.latest_fx, run.warnings
 
         # Downsample curves to <= 350 points for smooth UI rendering while preserving peaks/troughs/endpoints
         dates_idx = asset_prices.index

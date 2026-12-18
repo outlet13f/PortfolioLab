@@ -291,3 +291,61 @@ class DiscoverResponse(BaseModel):
     total_count: int
     top_recommendations: list[DiscoverPortfolioItem]
     results: list[DiscoverPortfolioItem]
+
+
+class StressWindowResult(BaseModel):
+    key: str
+    label: str
+    start: str
+    end: str
+    covered: bool = Field(..., description="False when the backtest data starts after the window")
+    portfolio_drawdown_pct: float | None = None
+    portfolio_return_pct: float | None = None
+    recovery_months: float | None = None
+    recovered: bool | None = None
+    benchmark_drawdown_pct: float | None = None
+    benchmark_recovery_months: float | None = None
+    benchmark_recovered: bool | None = None
+
+
+class EvidenceRun(BaseModel):
+    data_kind: Literal["MEASURED", "EXTENDED"]
+    start_date: str
+    end_date: str
+    years: float
+    cagr_pct: float
+    max_drawdown_pct: float
+    max_drawdown_date: str
+    volatility_pct: float
+    sharpe_ratio: float
+    worst_year_pct: float | None = None
+    benchmark_ticker: str = ""
+    benchmark_cagr_pct: float | None = None
+    benchmark_max_drawdown_pct: float | None = None
+    stress: list[StressWindowResult] = []
+
+
+class ProxyNote(BaseModel):
+    ticker: str
+    proxy: str
+    quality: Literal["SAME_INDEX", "SIMILAR"]
+    note: str
+
+
+class PresetEvidence(BaseModel):
+    key: str
+    preset_id: int
+    name: str
+    base_currency: CurrencyCode
+    expected_mdd_hint_pct: float
+    measured: EvidenceRun | None = None
+    extended: EvidenceRun | None = None
+    limiting_ticker: str = ""
+    proxies: list[ProxyNote] = []
+    error: str | None = None
+
+
+class PresetEvidenceResponse(BaseModel):
+    status: Literal["ready", "computing"]
+    computed_at: str | None = None
+    items: list[PresetEvidence] = []

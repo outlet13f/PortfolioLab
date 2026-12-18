@@ -11,6 +11,7 @@ from pydantic import BaseModel
 from portfoliolab.ai_advisor import AIAdvisorService, get_cli_availability
 from portfoliolab.catalog import get_presets
 from portfoliolab.discovery import PortfolioDiscoveryService
+from portfoliolab.evidence import PresetEvidenceService
 from portfoliolab.exporter import render_portfolio_markdown, render_rebalance_csv
 from portfoliolab.market import MarketDataService
 from portfoliolab.models import (
@@ -25,6 +26,7 @@ from portfoliolab.models import (
     InstrumentInfo,
     OptimizeRequest,
     PortfolioRecord,
+    PresetEvidenceResponse,
     RebalanceRequest,
     RebalanceResponse,
     SimulationRequest,
@@ -51,6 +53,7 @@ def create_app(db_path: Path | str | None = None) -> FastAPI:
     rebalancer = RebalanceCalculator(market=market)
     advisor = AIAdvisorService(quant=quant)
     discovery = PortfolioDiscoveryService(storage=storage)
+    evidence = PresetEvidenceService(market=market)
 
     app = FastAPI(
         title="PortfolioLab API",
@@ -69,6 +72,7 @@ def create_app(db_path: Path | str | None = None) -> FastAPI:
     app.state.quant = quant
     app.state.rebalancer = rebalancer
     app.state.advisor = advisor
+    app.state.evidence = evidence
 
     @app.get("/api/health")
     def health() -> dict:
@@ -85,6 +89,11 @@ def create_app(db_path: Path | str | None = None) -> FastAPI:
     @app.get("/api/presets", response_model=list[PortfolioRecord])
     def list_presets() -> list[PortfolioRecord]:
         return get_presets()
+
+    @app.get("/api/presets/evidence", response_model=PresetEvidenceResponse)
+    def preset_evidence() -> PresetEvidenceResponse:
+        """Measured backtest, stress-window behaviour and proxy-extended history per preset (computed in background)."""
+        return evidence.get()
 
     @app.post("/api/portfolios/discover", response_model=DiscoverResponse)
     def discover_portfolios(req: DiscoverRequest) -> DiscoverResponse:

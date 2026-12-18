@@ -35,6 +35,7 @@ import {
 } from 'lucide-react';
 import { api } from './api';
 import { DiscoverPanel } from './DiscoverPanel';
+import { PresetEvidencePanel } from './PresetEvidence';
 import { MoneyInput, formatHumanAmount } from './MoneyInput';
 import type {
   AIDesignResponse,
@@ -50,6 +51,7 @@ import type {
   InvestorProfile,
   PortfolioProposal,
   PortfolioRecord,
+  PresetEvidence,
   RebalanceFreq,
   RebalanceResponse,
   SimulationResponse,
@@ -235,6 +237,8 @@ export default function App() {
 
   // Saved portfolios & presets & report modal
   const [presets, setPresets] = useState<PortfolioRecord[]>([]);
+  const [presetEvidence, setPresetEvidence] = useState<PresetEvidence[]>([]);
+  const [evidenceLoading, setEvidenceLoading] = useState(true);
   const [savedPortfolios, setSavedPortfolios] = useState<PortfolioRecord[]>([]);
   const [reportMarkdown, setReportMarkdown] = useState('');
 
@@ -278,6 +282,37 @@ export default function App() {
     api.listPortfolios().then(setSavedPortfolios).catch(() => {});
     api.getHoldings().then(setHoldings).catch(() => {});
   }, []);
+
+  // Measured preset evidence is computed in the background on the server: poll until ready.
+  useEffect(() => {
+    let cancelled = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let attempts = 0;
+    const load = () => {
+      api
+        .getPresetEvidence()
+        .then((res) => {
+          if (cancelled) return;
+          if (res.items.length > 0) setPresetEvidence(res.items);
+          if (res.status === 'computing' && attempts++ < 40) {
+            timer = setTimeout(load, 4000);
+          } else {
+            setEvidenceLoading(false);
+          }
+        })
+        .catch(() => {
+          if (!cancelled) setEvidenceLoading(false);
+        });
+    };
+    load();
+    return () => {
+      cancelled = true;
+      if (timer) clearTimeout(timer);
+    };
+  }, []);
+
+  const evidenceByPresetId = useMemo(() => new Map(presetEvidence.map((e) => [e.preset_id, e])), [presetEvidence]);
+  const evidenceByKey = useMemo(() => new Map(presetEvidence.map((e) => [`preset:${e.key}`, e])), [presetEvidence]);
 
   const fxRate = health?.fx_usdkrw || 1380;
 
@@ -925,6 +960,7 @@ export default function App() {
             onOpenInEditor={loadPortfolioRecord}
             onOpenInSimulation={handleOpenRecordInSimulation}
             onCloneToSaved={handleClonePortfolioToSaved}
+            evidenceByKey={evidenceByKey}
           />
         )}
 
@@ -2691,6 +2727,9 @@ export default function App() {
                     </li>
                   ))}
                 </ul>
+                <div style={{ marginBlockStart: '0.6rem' }}>
+                  <PresetEvidencePanel ev={p.id != null ? evidenceByPresetId.get(p.id) : undefined} loading={evidenceLoading} />
+                </div>
               </div>
               <div className="btn-group" style={{ display: 'grid', gridTemplateColumns: '1fr 1fr' }}>
                 <button type="button" className="btn btn-primary btn-sm" onClick={() => loadPortfolioRecord(p)}>

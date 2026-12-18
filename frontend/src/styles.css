@@ -701,3 +701,20 @@ dialog.app-dialog::backdrop {
     padding: 0;
   }
 }
+
+/* Preset evidence tables: numbers right-aligned with breathing room */
+.evidence-table th,
+.evidence-table td {
+  padding: 0.18rem 0.3rem;
+  text-align: end;
+  white-space: nowrap;
+}
+.evidence-table th:first-child,
+.evidence-table td:first-child {
+  padding-inline-start: 0;
+  text-align: start;
+  white-space: normal;
+}
+.evidence-table thead th {
+  border-block-end: 1px solid var(--border);
+}

@@ -11,6 +11,7 @@ import type {
   InterviewMessage,
   InvestorProfile,
   PortfolioRecord,
+  PresetEvidenceResponse,
   RebalanceFreq,
   RebalanceResponse,
   SimulationResponse,
@@ -41,6 +42,8 @@ export const api = {
     requestJson<InstrumentInfo[]>(`/api/instruments/search?q=${encodeURIComponent(q)}&limit=12`),
 
   getPresets: () => requestJson<PortfolioRecord[]>('/api/presets'),
+
+  getPresetEvidence: () => requestJson<PresetEvidenceResponse>('/api/presets/evidence'),
 
   discoverPortfolios: (payload: {
     query: string;

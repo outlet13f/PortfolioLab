@@ -1,6 +1,7 @@
 import React, { useEffect, useId, useState } from 'react';
 import { Award, BookmarkPlus, Compass, PieChart, Search, TrendingUp } from 'lucide-react';
 import { api } from './api';
+import { MddLabel } from './PresetEvidence';
 import type {
   AccountType,
   DiscoverPortfolioItem,
@@ -8,6 +9,7 @@ import type {
   HoldingItem,
   InvestorProfile,
   PortfolioRecord,
+  PresetEvidence,
 } from './types';
 
 const QUICK_TAGS = [
@@ -43,6 +45,7 @@ interface DiscoverPanelProps {
   onOpenInEditor: (rec: PortfolioRecord) => void;
   onOpenInSimulation: (rec: PortfolioRecord) => void;
   onCloneToSaved: (rec: PortfolioRecord) => void;
+  evidenceByKey?: Map<string, PresetEvidence>;
 }
 
 function toPortfolioRecord(item: DiscoverPortfolioItem): PortfolioRecord {
@@ -64,6 +67,7 @@ export function DiscoverPanel({
   onOpenInEditor,
   onOpenInSimulation,
   onCloneToSaved,
+  evidenceByKey,
 }: DiscoverPanelProps) {
   const id = useId();
   const [query, setQuery] = useState('');
@@ -155,7 +159,7 @@ export function DiscoverPanel({
           <div
             style={{
               display: 'grid',
-              gridTemplateColumns: 'repeat(3, 1fr)',
+              gridTemplateColumns: 'repeat(2, 1fr)',
               gap: '0.35rem',
               background: 'var(--surface-muted)',
               padding: '0.5rem 0.6rem',
@@ -170,8 +174,8 @@ export function DiscoverPanel({
             <div>
               예상배당: <strong className="text-pos">{item.est_dividend_yield_pct.toFixed(2)}%</strong>
             </div>
-            <div>
-              참고 MDD: <strong className="text-neg">~-{item.expected_mdd_hint_pct.toFixed(0)}%</strong>
+            <div style={{ gridColumn: '1 / -1' }}>
+              <MddLabel ev={evidenceByKey?.get(item.key)} hint={item.expected_mdd_hint_pct} />
             </div>
           </div>
 
