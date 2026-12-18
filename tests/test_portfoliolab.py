@@ -266,6 +266,23 @@ def test_monte_carlo_future_simulation(tmp_path: Path) -> None:
     assert len(body["yearly_projections"]) == 11
     assert 0.0 <= s["goal_achievement_prob_pct"] <= 100.0
 
+    # basis: the numbers the result was derived from
+    b = body["basis"]
+    assert b["expected_annual_return_pct"] == s["expected_annual_return_pct"]
+    assert b["volatility_pct"] == s["expected_volatility_pct"]
+    # synthetic prices end in early 2024, so "last 3 years" leaves only a sliver of data: it must be disclosed
+    assert b["lookback_years_requested"] == 3 and 0 < b["data_years"] < 1
+    # expected return sits between the history and the equilibrium it is shrunk toward
+    lo, hi = sorted([b["hist_cagr_pct"], b["equilibrium_return_pct"]])
+    assert lo - 0.01 <= b["expected_annual_return_pct"] <= hi + 0.01
+    assert b["hist_max_drawdown_pct"] >= 0 and b["hist_worst_12m_pct"] is None  # under a year of data
+    scen = {sc["key"]: sc for sc in b["scenarios"]}
+    assert scen["BASE"]["final_p50"] == s["final_p50"]
+    assert scen["BASE"]["goal_achievement_prob_pct"] == s["goal_achievement_prob_pct"]
+    assert scen["LOWER"]["final_p50"] < scen["BASE"]["final_p50"]
+    assert scen["LOWER"]["goal_achievement_prob_pct"] <= scen["BASE"]["goal_achievement_prob_pct"]
+    assert any("데이터가" in c for c in b["cautions"])  # only ~3 years of data
+
 
 def test_portfolio_discovery_search_and_recommendation(tmp_path: Path) -> None:
     app = create_app(db_path=tmp_path / "test.db")

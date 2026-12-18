@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 
@@ -17,14 +18,21 @@ from portfoliolab.models import (
     CurrencyCode,
     OptimizeRequest,
     RebalanceFreq,
+    SimulationBasis,
     SimulationRequest,
     SimulationResponse,
+    SimulationScenario,
     SimulationSummary,
     SimulationYearPoint,
 )
 
 TRADING_DAYS_PER_YEAR = 252
 RISK_FREE_RATE = 0.03
+# Monte Carlo expected return: history shrunk toward a long-term nominal equilibrium (log terms)
+SIM_HIST_WEIGHT = 0.75
+SIM_EQUILIBRIUM_LOG_RETURN = 0.068
+SIM_SEED = 20261218
+SIM_LOWER_RETURN_SHIFT = 0.02
 
 
 @dataclass
@@ -565,7 +573,7 @@ class QuantEngine:
         # Annualized drift & volatility from historical daily log returns, shrunk slightly toward long-term equilibrium
         hist_mu_ann = float(np.mean(port_daily_log) * TRADING_DAYS_PER_YEAR)
         # Mild shrinkage toward 7.0% nominal equilibrium so short hot streaks don't extrapolate unrealistically
-        shrunk_log_mu_ann = 0.75 * hist_mu_ann + 0.25 * 0.068
+        shrunk_log_mu_ann = SIM_HIST_WEIGHT * hist_mu_ann + (1.0 - SIM_HIST_WEIGHT) * SIM_EQUILIBRIUM_LOG_RETURN
         sigma_ann = float(np.std(port_daily_log, ddof=1) * np.sqrt(TRADING_DAYS_PER_YEAR))
 
         # Expected geometric CAGR = exp(mu_log) - 1; arithmetic expected return = exp(mu_log + 0.5*sigma^2) - 1
@@ -585,7 +593,7 @@ class QuantEngine:
         mu_m = shrunk_log_mu_ann * dt_m
         sigma_m = sigma_ann * np.sqrt(dt_m)
 
-        rng = np.random.default_rng(20261218)
+        rng = np.random.default_rng(SIM_SEED)
         shocks = rng.normal(loc=mu_m, scale=sigma_m, size=(n_paths, n_months))
         growth_factors = np.exp(shocks)
 
@@ -660,10 +668,145 @@ class QuantEngine:
             expected_goal_year=expected_goal_year,
         )
 
+        basis = self._simulation_basis(
+            req=req,
+            dates=prices.index,
+            port_daily_simple=port_daily_simple,
+            hist_mu_ann=hist_mu_ann,
+            mu_ann=shrunk_log_mu_ann,
+            sigma_ann=sigma_ann,
+            base_p50=float(last_pt.p50),
+            base_goal_prob=goal_prob,
+        )
+
         return SimulationResponse(
             base_currency=req.base_currency,
             fx_rate_used=latest_fx,
             summary=summary,
             yearly_projections=yearly_points,
             warnings=warnings,
+            basis=basis,
+        )
+
+    @staticmethod
+    def _final_values(req: SimulationRequest, mu_ann: float, sigma_ann: float) -> np.ndarray:
+        """Final wealth of every path for a given log drift; same seed and cash flows as the main run."""
+        n_months = req.horizon_years * 12
+        rng = np.random.default_rng(SIM_SEED)
+        shocks = rng.normal(loc=mu_ann / 12.0, scale=sigma_ann * np.sqrt(1.0 / 12.0), size=(req.num_paths, n_months))
+        growth = np.exp(shocks)
+        vals = np.full(req.num_paths, float(req.initial_capital), dtype=float)
+        contrib_growth = req.annual_contribution_growth_pct / 100.0
+        for m in range(n_months):
+            vals = vals * growth[:, m] + float(req.monthly_contribution) * ((1.0 + contrib_growth) ** (m // 12))
+        return vals
+
+    def _simulation_basis(
+        self,
+        req: SimulationRequest,
+        dates: pd.DatetimeIndex,
+        port_daily_simple: np.ndarray,
+        hist_mu_ann: float,
+        mu_ann: float,
+        sigma_ann: float,
+        base_p50: float,
+        base_goal_prob: float,
+    ) -> SimulationBasis:
+        data_years = max((dates[-1] - dates[0]).days / 365.25, 1.0 / TRADING_DAYS_PER_YEAR)
+        twr = np.concatenate([[1.0], np.cumprod(1.0 + port_daily_simple)])
+        twr_series = pd.Series(twr, index=dates[: len(twr)])
+        hist_mdd = abs(float(np.min(self._drawdown_pct(twr))))
+        worst_12m = (
+            (float(np.min(twr[TRADING_DAYS_PER_YEAR:] / twr[:-TRADING_DAYS_PER_YEAR])) - 1.0) * 100.0
+            if len(twr) > TRADING_DAYS_PER_YEAR
+            else None
+        )
+        monthly = twr_series.resample("ME").last()
+        monthly = pd.concat([twr_series.iloc[:1], monthly]).pct_change().dropna()
+        worst_month = float(monthly.min()) if not monthly.empty else 0.0
+
+        # Probability the model draws a month at least as bad as the worst one in the data
+        mu_m, sigma_m = mu_ann / 12.0, sigma_ann * math.sqrt(1.0 / 12.0)
+        if sigma_m > 1e-12 and worst_month > -1.0:
+            z = (math.log1p(worst_month) - mu_m) / sigma_m
+            model_worst_prob = 0.5 * (1.0 + math.erf(z / math.sqrt(2.0))) * 100.0
+        else:
+            model_worst_prob = 0.0
+
+        def goal_prob(vals: np.ndarray) -> float:
+            return float(np.mean(vals >= req.goal_amount) * 100.0) if req.goal_amount > 0 else 100.0
+
+        scenarios = [
+            SimulationScenario(
+                key="BASE",
+                label="기본 (현재 결과)",
+                expected_annual_return_pct=round((math.exp(mu_ann) - 1.0) * 100.0, 2),
+                final_p50=round(base_p50, 2),
+                goal_achievement_prob_pct=round(base_goal_prob, 1),
+            )
+        ]
+        lower_mu = mu_ann - SIM_LOWER_RETURN_SHIFT
+        lower = self._final_values(req, lower_mu, sigma_ann)
+        scenarios.append(
+            SimulationScenario(
+                key="LOWER",
+                label=f"기대수익률이 {SIM_LOWER_RETURN_SHIFT * 100:.0f}%p 낮다면",
+                expected_annual_return_pct=round((math.exp(lower_mu) - 1.0) * 100.0, 2),
+                final_p50=round(float(np.median(lower)), 2),
+                goal_achievement_prob_pct=round(goal_prob(lower), 1),
+            )
+        )
+        hist = self._final_values(req, hist_mu_ann, sigma_ann)
+        scenarios.append(
+            SimulationScenario(
+                key="HISTORICAL",
+                label="과거 수익률이 그대로 이어진다면",
+                expected_annual_return_pct=round((math.exp(hist_mu_ann) - 1.0) * 100.0, 2),
+                final_p50=round(float(np.median(hist)), 2),
+                goal_achievement_prob_pct=round(goal_prob(hist), 1),
+            )
+        )
+
+        hist_cagr = (math.exp(hist_mu_ann) - 1.0) * 100.0
+        cautions: list[str] = []
+        if data_years < 5:
+            cautions.append(
+                f"사용한 데이터가 {data_years:.1f}년뿐이라 큰 하락장을 포함하지 않았을 수 있습니다. 변동성과 위험이 실제보다 작게 잡혔을 수 있습니다."
+            )
+        if hist_cagr > 12.0:
+            cautions.append(
+                f"과거 연복리 {hist_cagr:.1f}%는 장기 평균보다 높은 구간입니다. 장기 평균 쪽으로 25%만 낮췄으므로 결과가 낙관적일 수 있습니다."
+            )
+        if hist_cagr > 20.0:
+            cautions.append(
+                "지금 성과가 좋은 종목·지수를 골라 과거를 계산하면 수익률이 부풀려집니다(사후 선택 편향). 과거 수익률이 다시 반복된다고 보기 어렵습니다."
+            )
+        if data_years + 0.5 < req.lookback_years:
+            cautions.append(
+                f"요청한 {req.lookback_years}년보다 짧은 {data_years:.1f}년치만 사용했습니다(가장 늦게 상장된 종목 기준)."
+            )
+        if model_worst_prob < 0.5 and worst_month < -0.05:
+            once_in = 100.0 / model_worst_prob / 12.0 if model_worst_prob > 0 else float("inf")
+            span = f"약 {once_in:,.0f}년에 한 번" if math.isfinite(once_in) else "사실상 0%"
+            cautions.append(
+                f"과거 최악의 달({worst_month * 100:.1f}%)이 이 모델에서는 {span} 수준으로만 나옵니다. 모델이 급락 가능성을 과소평가하므로 하위 10% 값도 더 나빠질 수 있습니다."
+            )
+
+        return SimulationBasis(
+            data_start=dates[0].strftime("%Y-%m-%d"),
+            data_end=dates[-1].strftime("%Y-%m-%d"),
+            data_years=round(data_years, 1),
+            lookback_years_requested=req.lookback_years,
+            hist_cagr_pct=round(hist_cagr, 2),
+            equilibrium_return_pct=round((math.exp(SIM_EQUILIBRIUM_LOG_RETURN) - 1.0) * 100.0, 2),
+            hist_weight_pct=round(SIM_HIST_WEIGHT * 100.0, 0),
+            expected_annual_return_pct=round((math.exp(mu_ann) - 1.0) * 100.0, 2),
+            volatility_pct=round(sigma_ann * 100.0, 2),
+            hist_max_drawdown_pct=round(hist_mdd, 2),
+            hist_worst_12m_pct=round(worst_12m, 2) if worst_12m is not None else None,
+            hist_worst_month_pct=round(worst_month * 100.0, 2),
+            model_worst_month_prob_pct=round(model_worst_prob, 3),
+            num_paths=req.num_paths,
+            scenarios=scenarios,
+            cautions=cautions,
         )

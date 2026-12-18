@@ -36,6 +36,7 @@ import {
 import { api } from './api';
 import { DiscoverPanel } from './DiscoverPanel';
 import { PresetEvidencePanel } from './PresetEvidence';
+import { SimulationBasisCard } from './SimulationBasis';
 import { MoneyInput, formatHumanAmount } from './MoneyInput';
 import type {
   AIDesignResponse,
@@ -2582,6 +2583,8 @@ export default function App() {
                       <div className="kpi-sub">기대 최종 자산의 연 4% 안전 인출 기준</div>
                     </div>
                   </div>
+
+                  <SimulationBasisCard res={simulationRes} />
 
                   <div className="card" style={{ marginBlockEnd: '1.15rem' }}>
                     <h3 className="card-title">

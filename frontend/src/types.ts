@@ -196,12 +196,40 @@ export interface SimulationSummary {
   expected_goal_year?: number | null;
 }
 
+export interface SimulationScenario {
+  key: 'BASE' | 'LOWER' | 'HISTORICAL';
+  label: string;
+  expected_annual_return_pct: number;
+  final_p50: number;
+  goal_achievement_prob_pct: number;
+}
+
+export interface SimulationBasis {
+  data_start: string;
+  data_end: string;
+  data_years: number;
+  lookback_years_requested: number;
+  hist_cagr_pct: number;
+  equilibrium_return_pct: number;
+  hist_weight_pct: number;
+  expected_annual_return_pct: number;
+  volatility_pct: number;
+  hist_max_drawdown_pct: number;
+  hist_worst_12m_pct: number | null;
+  hist_worst_month_pct: number;
+  model_worst_month_prob_pct: number;
+  num_paths: number;
+  scenarios: SimulationScenario[];
+  cautions: string[];
+}
+
 export interface SimulationResponse {
   base_currency: CurrencyCode;
   fx_rate_used: number;
   summary: SimulationSummary;
   yearly_projections: SimulationYearPoint[];
   warnings: string[];
+  basis?: SimulationBasis | null;
 }
 
 export interface DiscoverPortfolioItem {

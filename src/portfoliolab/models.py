@@ -243,12 +243,44 @@ class SimulationSummary(BaseModel):
     expected_goal_year: int | None = None
 
 
+class SimulationScenario(BaseModel):
+    key: Literal["BASE", "LOWER", "HISTORICAL"]
+    label: str
+    expected_annual_return_pct: float
+    final_p50: float
+    goal_achievement_prob_pct: float
+
+
+class SimulationBasis(BaseModel):
+    """What the simulation's numbers were derived from, so the result can be checked."""
+
+    data_start: str
+    data_end: str
+    data_years: float
+    lookback_years_requested: int
+    hist_cagr_pct: float = Field(..., description="Annualized return of the portfolio over the data window")
+    equilibrium_return_pct: float = Field(..., description="Long-term nominal return the history is shrunk toward")
+    hist_weight_pct: float = Field(..., description="Weight of the history in the expected return (rest: equilibrium)")
+    expected_annual_return_pct: float
+    volatility_pct: float
+    hist_max_drawdown_pct: float
+    hist_worst_12m_pct: float | None = None
+    hist_worst_month_pct: float
+    model_worst_month_prob_pct: float = Field(
+        ..., description="Chance per month that the model draws a month at least as bad as the worst historical one"
+    )
+    num_paths: int
+    scenarios: list[SimulationScenario] = []
+    cautions: list[str] = []
+
+
 class SimulationResponse(BaseModel):
     base_currency: CurrencyCode
     fx_rate_used: float
     summary: SimulationSummary
     yearly_projections: list[SimulationYearPoint]
     warnings: list[str] = []
+    basis: SimulationBasis | None = None
 
 
 class DiscoverRequest(BaseModel):
