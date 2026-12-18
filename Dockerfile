@@ -11,7 +11,9 @@ WORKDIR /home/user/app
 
 COPY --chown=user pyproject.toml README.md ./
 COPY --chown=user src ./src
-RUN pip install .
+RUN pip install . \
+    && mkdir -p /home/user/app/data \
+    && chown -R user:user /home/user/app
 
 USER user
 ENV HOME=/home/user \

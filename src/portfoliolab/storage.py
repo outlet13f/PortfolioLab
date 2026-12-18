@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
+import tempfile
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -17,7 +18,13 @@ DEFAULT_DB_PATH = Path(
 class Storage:
     def __init__(self, db_path: Path | str | None = None) -> None:
         self.db_path = Path(db_path) if db_path else DEFAULT_DB_PATH
-        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        except PermissionError:
+            # Read-only or foreign-owned app dir (e.g. some container hosts): fall back to a temp dir.
+            fallback = Path(tempfile.gettempdir()) / "portfoliolab" / self.db_path.name
+            fallback.parent.mkdir(parents=True, exist_ok=True)
+            self.db_path = fallback
         self._init_db()
 
     def _connect(self) -> sqlite3.Connection:
