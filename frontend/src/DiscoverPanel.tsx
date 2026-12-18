@@ -1,7 +1,7 @@
 import React, { useEffect, useId, useState } from 'react';
 import { Award, BookmarkPlus, Compass, PieChart, Search, TrendingUp } from 'lucide-react';
 import { api } from './api';
-import { MddLabel, ReturnCautionBadge, returnCaution } from './PresetEvidence';
+import { MddLabel, ReturnCautionBadge, SuitabilityBlock, returnCaution } from './PresetEvidence';
 import type {
   AccountType,
   DiscoverPortfolioItem,
@@ -190,6 +190,12 @@ export function DiscoverPanel({
               </div>
             )}
           </div>
+
+          {evidenceByKey?.get(item.key)?.suitability && (
+            <div style={{ marginBlockEnd: '0.55rem' }}>
+              <SuitabilityBlock ev={evidenceByKey.get(item.key)} compact />
+            </div>
+          )}
 
           {/* Compatible account badges */}
           <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.28rem', marginBlockEnd: '0.55rem' }}>

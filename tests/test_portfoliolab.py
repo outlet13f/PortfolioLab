@@ -604,3 +604,43 @@ def test_html_and_markdown_plan_export_with_basis(tmp_path: Path) -> None:
     # portfolio only: no empty sections, no charts
     bare = client.post("/api/export/html", json={"portfolio": portfolio}).text
     assert "1. 목표 자산배분" in bare and "2. 과거 성과" not in bare and "<svg" not in bare
+
+
+def test_suitability_is_derived_from_measured_evidence() -> None:
+    from portfoliolab.catalog import enrich_allocation
+    from portfoliolab.models import AllocationItem, EvidenceRun, HoldingPeriodStat, PresetEvidence
+    from portfoliolab.suitability import assess
+
+    def run(mdd: float, cagr: float, one_year_loss: float, recovery: float | None) -> EvidenceRun:
+        return EvidenceRun(
+            data_kind="MEASURED", start_date="2011-12-19", end_date="2026-12-18", years=15.0,
+            cagr_pct=cagr, max_drawdown_pct=mdd, max_drawdown_date="2022-12-28",
+            max_drawdown_peak_date="2021-12-01", max_drawdown_recovery_date="2024-01-02" if recovery else None,
+            max_drawdown_recovery_months=recovery, volatility_pct=20, sharpe_ratio=0.8,
+            benchmark_ticker="SPY", benchmark_cagr_pct=14.6, benchmark_max_drawdown_pct=33.7,
+            holding_periods=[
+                HoldingPeriodStat(years=1, samples=3000, loss_probability_pct=one_year_loss, worst_return_pct=-30, median_annual_return_pct=15),
+                HoldingPeriodStat(years=3, samples=2500, loss_probability_pct=0, worst_return_pct=5, median_annual_return_pct=15),
+                HoldingPeriodStat(years=5, samples=2000, loss_probability_pct=0, worst_return_pct=20, median_annual_return_pct=15),
+            ],
+        )
+
+    # concentrated, volatile, US-listed stocks with a huge past return
+    stocks = [enrich_allocation(AllocationItem(ticker=t, weight=25)) for t in ("NVDA", "MSFT", "AAPL", "AVGO")]
+    ev = PresetEvidence(key="x", preset_id=1, name="x", base_currency="USD", expected_mdd_hint_pct=40, measured=run(48.8, 34.9, 11, 9))
+    s = assess({}, stocks, ev)
+    assert s is not None
+    fits, nots = " ".join(p.text for p in s.fits), " ".join(p.text for p in s.not_fits)
+    assert "5년 이상" in fits  # 3y was loss-free, but a -49% drawdown asks for a longer horizon
+    assert "$5,120까지" in nots and "1~2년 안에" in nots and "연 35%" in nots and "개별 기업" in nots
+    assert len(s.not_fits) == 5  # capped, most important first
+    assert all(p.why for p in s.fits + s.not_fits)  # every claim cites its number
+
+    # calm KR-listed mix: tax accounts fit, short money and index-chasers don't
+    calm = [enrich_allocation(AllocationItem(ticker=t, weight=w)) for t, w in (("360750", 40), ("305080", 30), ("411060", 30))]
+    ev2 = PresetEvidence(key="y", preset_id=2, name="y", base_currency="KRW", expected_mdd_hint_pct=10, measured=run(10.5, 8.0, 0, 30))
+    s2 = assess({}, calm, ev2)
+    fits2, nots2 = " ".join(p.text for p in s2.fits), " ".join(p.text for p in s2.not_fits)
+    assert "변동이 작은" in fits2 and "연금저축·ISA·IRP" in fits2 and "지수보다 덜 떨어지는" in fits2
+    assert "지수(SPY)만큼" in nots2 and "손실 구간이 길어지면" in nots2  # 30-month recovery
+    assert "1~2년 안에" not in nots2  # no 1-year losses in this history

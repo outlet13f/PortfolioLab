@@ -379,6 +379,17 @@ class ProxyNote(BaseModel):
     note: str
 
 
+class SuitabilityPoint(BaseModel):
+    text: str
+    why: str = Field("", description="The measured number the statement rests on")
+
+
+class Suitability(BaseModel):
+    basis: str = ""
+    fits: list[SuitabilityPoint] = []
+    not_fits: list[SuitabilityPoint] = []
+
+
 class PresetEvidence(BaseModel):
     key: str
     preset_id: int
@@ -389,6 +400,7 @@ class PresetEvidence(BaseModel):
     extended: EvidenceRun | None = None
     limiting_ticker: str = ""
     proxies: list[ProxyNote] = []
+    suitability: Suitability | None = None
     error: str | None = None
 
 

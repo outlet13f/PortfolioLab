@@ -1,5 +1,11 @@
 import React from 'react';
-import type { CurrencyCode, EvidenceRun, PresetEvidence as Evidence, StressWindowResult } from './types';
+import type {
+  CurrencyCode,
+  EvidenceRun,
+  PresetEvidence as Evidence,
+  StressWindowResult,
+  SuitabilityPoint,
+} from './types';
 
 const ym = (iso: string) => iso.slice(0, 7).replace('-', '.');
 const pct = (v: number | null | undefined, digits = 1) => (v == null ? '–' : `${v.toFixed(digits)}%`);
@@ -88,6 +94,57 @@ export function ReturnCautionBadge({ ev }: { ev?: Evidence }) {
     >
       {c.level === 'extreme' ? '⚠ 사후 선택 편향 주의' : '⚠ 고수익 구간 주의'}
     </span>
+  );
+}
+
+function SuitabilityList({ title, points, tone }: { title: string; points: SuitabilityPoint[]; tone: 'fit' | 'not' }) {
+  if (!points.length) return null;
+  const color = tone === 'fit' ? 'var(--positive, #047857)' : 'var(--negative)';
+  return (
+    <div>
+      <strong style={{ fontSize: '0.78rem', color }}>{title}</strong>
+      <ul style={{ margin: '0.2rem 0 0', paddingInlineStart: 0, listStyle: 'none', display: 'grid', gap: '0.3rem' }}>
+        {points.map((p) => (
+          <li key={p.text} style={{ display: 'grid', gridTemplateColumns: '1rem 1fr', fontSize: '0.78rem', lineHeight: 1.45 }}>
+            <span aria-hidden="true" style={{ color, fontWeight: 700 }}>
+              {tone === 'fit' ? '✓' : '✕'}
+            </span>
+            <span>
+              <span style={{ fontWeight: 600 }}>{p.text}</span>
+              {p.why && <span style={{ display: 'block', color: 'var(--text-muted)', fontSize: '0.74rem' }}>{p.why}</span>}
+            </span>
+          </li>
+        ))}
+      </ul>
+    </div>
+  );
+}
+
+/** "Who this suits / who it doesn't", each point backed by a measured number. */
+export function SuitabilityBlock({ ev, compact = false }: { ev?: Evidence; compact?: boolean }) {
+  const s = ev?.suitability;
+  if (!s || (!s.fits.length && !s.not_fits.length)) return null;
+  const body = (
+    <div style={{ display: 'grid', gap: '0.45rem', marginBlockStart: compact ? '0.35rem' : 0 }}>
+      <SuitabilityList title="이런 분께 맞아요" points={s.fits} tone="fit" />
+      <SuitabilityList title="이런 분께는 맞지 않아요" points={s.not_fits} tone="not" />
+      <span style={{ fontSize: '0.7rem', color: 'var(--text-muted)' }}>{s.basis} · 미래 성과를 보장하지 않습니다.</span>
+    </div>
+  );
+  if (compact) {
+    return (
+      <details style={{ fontSize: '0.78rem' }}>
+        <summary style={{ cursor: 'pointer', fontWeight: 600 }}>
+          이런 분께 맞음 {s.fits.length} · 맞지 않음 {s.not_fits.length}
+        </summary>
+        {body}
+      </details>
+    );
+  }
+  return (
+    <section aria-label="이런 분께 맞음과 맞지 않음" style={{ borderBlockEnd: '1px solid var(--border)', paddingBlockEnd: '0.5rem' }}>
+      {body}
+    </section>
   );
 }
 
@@ -283,6 +340,8 @@ export function PresetEvidencePanel({ ev, loading }: { ev?: Evidence; loading: b
       </div>
 
       <ReturnCautionBox ev={ev} />
+
+      <SuitabilityBlock ev={ev} />
 
       <DrawdownInMoney run={stressRun} currency={ev.base_currency} />
 

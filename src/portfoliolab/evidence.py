@@ -16,7 +16,7 @@ from datetime import UTC, datetime, timedelta
 import numpy as np
 import pandas as pd
 
-from portfoliolab.catalog import PRESET_PORTFOLIOS, normalize_ticker
+from portfoliolab.catalog import PRESET_PORTFOLIOS, enrich_allocation, normalize_ticker
 from portfoliolab.market import MarketDataService
 from portfoliolab.models import (
     AllocationItem,
@@ -29,6 +29,7 @@ from portfoliolab.models import (
     StressWindowResult,
 )
 from portfoliolab.quant import DailyBacktest, QuantEngine
+from portfoliolab.suitability import assess
 
 logger = logging.getLogger(__name__)
 
@@ -252,6 +253,14 @@ def _preset_request(preset: dict) -> BacktestRequest:
 
 
 def build_preset_evidence(market: MarketDataService, preset: dict, preset_id: int) -> PresetEvidence:
+    ev = _build_runs(market, preset, preset_id)
+    if ev.measured is not None:
+        allocs = [enrich_allocation(AllocationItem(**a)) for a in preset["allocations"]]
+        ev.suitability = assess(preset, allocs, ev)
+    return ev
+
+
+def _build_runs(market: MarketDataService, preset: dict, preset_id: int) -> PresetEvidence:
     ev = PresetEvidence(
         key=preset["key"],
         preset_id=preset_id,

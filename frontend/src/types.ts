@@ -340,7 +340,19 @@ export interface PresetEvidence {
   extended: EvidenceRun | null;
   limiting_ticker: string;
   proxies: ProxyNote[];
+  suitability: Suitability | null;
   error: string | null;
+}
+
+export interface SuitabilityPoint {
+  text: string;
+  why: string;
+}
+
+export interface Suitability {
+  basis: string;
+  fits: SuitabilityPoint[];
+  not_fits: SuitabilityPoint[];
 }
 
 export interface PresetEvidenceResponse {
