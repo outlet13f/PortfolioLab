@@ -272,7 +272,10 @@ export function PresetEvidencePanel({ ev, loading }: { ev?: Evidence; loading: b
             </li>
           )}
           <li>회복 = 위기 저점에서 직전 고점을 되찾기까지 걸린 기간. 프리셋의 리밸런싱 주기와 거래비용 0.1%를 반영했습니다.</li>
-          <li>국내 ETF는 분배금 제외 가격, 미국 ETF는 배당 재투자 기준이라 국내 배당형은 실제보다 낮게 나옵니다.</li>
+          <li>
+            국내·미국 모두 분배금·배당을 재투자한 기준입니다(국내 ETF는 네이버 수정주가, 국내 개별주는 Yahoo Finance 배당 내역으로
+            보정). 배당소득세는 반영하지 않았습니다.
+          </li>
           <li>
             기존 추정 MDD ~-{ev.expected_mdd_hint_pct.toFixed(0)}%는 직접 입력한 참고치입니다. 과거 성과는 미래 수익을 보장하지
             않습니다.

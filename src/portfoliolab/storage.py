@@ -220,6 +220,11 @@ class Storage:
         series = {r["trade_date"]: float(r["close_price"]) for r in rows}
         return series, (meta["fetched_at"] if meta else None)
 
+    def get_price_source(self, ticker: str) -> str | None:
+        with self._connect() as conn:
+            row = conn.execute("SELECT source FROM price_meta WHERE ticker = ?", (ticker,)).fetchone()
+        return row["source"] if row else None
+
     def save_cached_prices(self, ticker: str, prices: dict[str, float], source: str = "live") -> None:
         if not prices:
             return

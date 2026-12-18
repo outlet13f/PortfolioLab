@@ -17,6 +17,9 @@ logger = logging.getLogger(__name__)
 
 FX_TICKER = "USDKRW=X"
 CACHE_TTL_HOURS = 12
+# Bump when the meaning of cached remote prices changes, so old caches are fetched again.
+# v2: KR prices are total-return (Naver ETFs already are; KR stocks get Yahoo dividend factors).
+REMOTE_SOURCE = "remote-v2"
 
 
 class MarketDataService:
@@ -115,6 +118,8 @@ class MarketDataService:
         cached_dict, fetched_at = self.storage.get_cached_prices(norm)
 
         needs_fetch = force_refresh or not cached_dict
+        if not needs_fetch and self.storage.get_price_source(norm) == "remote":
+            needs_fetch = True  # cached before total-return handling (REMOTE_SOURCE)
         if not needs_fetch and fetched_at:
             try:
                 ts = datetime.fromisoformat(fetched_at)
@@ -128,7 +133,7 @@ class MarketDataService:
         if needs_fetch:
             fresh = self._fetch_remote_series(norm)
             if fresh:
-                self.storage.save_cached_prices(norm, fresh, source="remote")
+                self.storage.save_cached_prices(norm, fresh, source=REMOTE_SOURCE)
                 cached_dict.update(fresh)
 
         if not cached_dict:
@@ -171,7 +176,7 @@ class MarketDataService:
         if re.fullmatch(r"\d{6}", norm_ticker):
             naver_data = self._fetch_naver_kr_daily(norm_ticker)
             if naver_data:
-                return naver_data
+                return add_kr_dividends(naver_data, self._fetch_yahoo_dividend_factor(norm_ticker))
             for suffix in (".KS", ".KQ"):
                 yf_data = self._fetch_yfinance_daily(f"{norm_ticker}{suffix}")
                 if yf_data:
@@ -208,6 +213,24 @@ class MarketDataService:
             return {}
 
     @staticmethod
+    def _fetch_yahoo_dividend_factor(code: str) -> tuple[pd.Series, pd.Series] | None:
+        """Yahoo's unadjusted close and Adj Close / Close (the cumulative dividend factor) for a KR code."""
+        for suffix in (".KS", ".KQ"):
+            try:
+                hist = yf.Ticker(f"{code}{suffix}").history(period="max", interval="1d", auto_adjust=False)
+            except Exception as exc:
+                logger.warning("yfinance dividend factor failed for %s%s: %s", code, suffix, exc)
+                continue
+            if hist is None or hist.empty or not {"Close", "Adj Close"} <= set(hist.columns):
+                continue
+            hist = hist[(hist["Close"] > 0) & (hist["Adj Close"] > 0)]
+            idx = pd.DatetimeIndex(hist.index).tz_localize(None).normalize()
+            raw = pd.Series(hist["Close"].to_numpy(dtype=float), index=idx)
+            factor = pd.Series((hist["Adj Close"] / hist["Close"]).to_numpy(dtype=float), index=idx)
+            return raw[~raw.index.duplicated()], factor[~factor.index.duplicated()]
+        return None
+
+    @staticmethod
     def _fetch_yfinance_daily(symbol: str) -> dict[str, float]:
         try:
             tk = yf.Ticker(symbol)
@@ -228,3 +251,28 @@ class MarketDataService:
 
     def get_instrument_info(self, ticker: str) -> InstrumentInfo:
         return infer_instrument(ticker)
+
+
+def add_kr_dividends(naver: dict[str, float], yahoo: tuple[pd.Series, pd.Series] | None) -> dict[str, float]:
+    """Make Naver closes total-return when they are price-only.
+
+    Naver's chart already reinvests ETF distributions but not stock dividends. Decide per ticker by
+    comparing Naver with Yahoo's unadjusted close at the earliest common date where dividends matter:
+    if Naver sits on the unadjusted price, multiply by Yahoo's Adj Close / Close factor.
+    """
+    if not yahoo:
+        return naver
+    raw, factor = yahoo
+    nv = pd.Series(naver, dtype=float)
+    nv.index = pd.to_datetime(nv.index)
+    common = nv.index.intersection(raw.index)
+    meaningful = [d for d in common if factor.loc[d] < 0.98]
+    if not meaningful:
+        return naver
+    d0 = meaningful[0]
+    adj0 = raw.loc[d0] * factor.loc[d0]
+    if abs(nv.loc[d0] - raw.loc[d0]) >= abs(nv.loc[d0] - adj0):
+        return naver  # already total-return (ETF)
+    f = factor.reindex(nv.index.union(factor.index)).sort_index().ffill().bfill().reindex(nv.index)
+    adjusted = nv * f
+    return {d.strftime("%Y-%m-%d"): round(float(v), 4) for d, v in adjusted.items()}

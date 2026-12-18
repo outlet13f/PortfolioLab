@@ -403,3 +403,20 @@ def test_drawdown_path_holding_periods_and_measured_matching(tmp_path: Path) -> 
     assert aw.mdd_pct == 23.7 and aw.mdd_source == "EXTENDED" and aw.expected_mdd_hint_pct == 12.0
     assert not any("허용 낙폭" in r for r in aw.match_reasons)
     assert items["preset:permanent-4x25"].mdd_source == "ESTIMATE"
+
+
+def test_kr_dividend_adjustment_only_for_price_only_series() -> None:
+    from portfoliolab.market import add_kr_dividends
+
+    idx = pd.to_datetime(["2024-01-02", "2024-01-03", "2024-01-04"])
+    yahoo_raw = pd.Series([100.0, 100.0, 100.0], index=idx)
+    factor = pd.Series([0.95, 0.95, 1.0], index=idx)  # a 5% dividend went ex on 2024-01-04
+
+    # stock: Naver shows the unadjusted price -> scaled by the dividend factor, latest price unchanged
+    stock = add_kr_dividends({"2024-01-02": 100.0, "2024-01-03": 100.0, "2024-01-04": 100.0}, (yahoo_raw, factor))
+    assert stock == {"2024-01-02": 95.0, "2024-01-03": 95.0, "2024-01-04": 100.0}
+
+    # ETF: Naver already reinvests distributions (matches Adj Close) -> left alone
+    etf = {"2024-01-02": 95.0, "2024-01-03": 95.0, "2024-01-04": 100.0}
+    assert add_kr_dividends(etf, (yahoo_raw, factor)) == etf
+    assert add_kr_dividends(etf, None) == etf
