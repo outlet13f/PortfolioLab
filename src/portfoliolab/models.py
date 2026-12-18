@@ -279,6 +279,9 @@ class DiscoverPortfolioItem(BaseModel):
     safe_weight_pct: float = 0.0
     est_dividend_yield_pct: float = 0.0
     expected_mdd_hint_pct: float = 20.0
+    mdd_pct: float = Field(20.0, description="MDD used for matching: backtested when available, else the estimate")
+    mdd_source: Literal["MEASURED", "EXTENDED", "ESTIMATE"] = "ESTIMATE"
+    mdd_years: float | None = None
     base_currency: CurrencyCode = "KRW"
     benchmark: str = "SPY"
     rebalance_freq: RebalanceFreq = "QUARTERLY"
@@ -308,6 +311,14 @@ class StressWindowResult(BaseModel):
     benchmark_recovered: bool | None = None
 
 
+class HoldingPeriodStat(BaseModel):
+    years: int
+    samples: int = Field(..., description="Number of daily start dates the statistic is based on")
+    loss_probability_pct: float
+    worst_return_pct: float
+    median_annual_return_pct: float
+
+
 class EvidenceRun(BaseModel):
     data_kind: Literal["MEASURED", "EXTENDED"]
     start_date: str
@@ -316,6 +327,9 @@ class EvidenceRun(BaseModel):
     cagr_pct: float
     max_drawdown_pct: float
     max_drawdown_date: str
+    max_drawdown_peak_date: str = ""
+    max_drawdown_recovery_date: str | None = None
+    max_drawdown_recovery_months: float | None = None
     volatility_pct: float
     sharpe_ratio: float
     worst_year_pct: float | None = None
@@ -323,6 +337,7 @@ class EvidenceRun(BaseModel):
     benchmark_cagr_pct: float | None = None
     benchmark_max_drawdown_pct: float | None = None
     stress: list[StressWindowResult] = []
+    holding_periods: list[HoldingPeriodStat] = []
 
 
 class ProxyNote(BaseModel):

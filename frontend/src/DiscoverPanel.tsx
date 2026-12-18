@@ -81,6 +81,8 @@ export function DiscoverPanel({
   const [data, setData] = useState<DiscoverResponse | null>(null);
   const [loading, setLoading] = useState(false);
 
+  const evidenceCount = evidenceByKey?.size ?? 0;
+
   useEffect(() => {
     const timer = setTimeout(() => {
       setLoading(true);
@@ -101,7 +103,8 @@ export function DiscoverPanel({
         .finally(() => setLoading(false));
     }, 120);
     return () => clearTimeout(timer);
-  }, [query, marketFilter, accountFilter, riskFilter, goalFilter, sourceFilter, sortBy, profile, holdings]);
+    // evidenceCount: re-score once backtested MDDs arrive (the server matches on them instead of estimates)
+  }, [query, marketFilter, accountFilter, riskFilter, goalFilter, sourceFilter, sortBy, profile, holdings, evidenceCount]);
 
   const renderCard = (item: DiscoverPortfolioItem, highlightTopRank?: number) => {
     const rec = toPortfolioRecord(item);

@@ -220,6 +220,9 @@ export interface DiscoverPortfolioItem {
   safe_weight_pct: number;
   est_dividend_yield_pct: number;
   expected_mdd_hint_pct: number;
+  mdd_pct: number;
+  mdd_source: 'MEASURED' | 'EXTENDED' | 'ESTIMATE';
+  mdd_years: number | null;
   base_currency: CurrencyCode;
   benchmark: string;
   rebalance_freq: RebalanceFreq;
@@ -263,6 +266,14 @@ export interface StressWindowResult {
   benchmark_recovered: boolean | null;
 }
 
+export interface HoldingPeriodStat {
+  years: number;
+  samples: number;
+  loss_probability_pct: number;
+  worst_return_pct: number;
+  median_annual_return_pct: number;
+}
+
 export interface EvidenceRun {
   data_kind: 'MEASURED' | 'EXTENDED';
   start_date: string;
@@ -271,6 +282,9 @@ export interface EvidenceRun {
   cagr_pct: number;
   max_drawdown_pct: number;
   max_drawdown_date: string;
+  max_drawdown_peak_date: string;
+  max_drawdown_recovery_date: string | null;
+  max_drawdown_recovery_months: number | null;
   volatility_pct: number;
   sharpe_ratio: number;
   worst_year_pct: number | null;
@@ -278,6 +292,7 @@ export interface EvidenceRun {
   benchmark_cagr_pct: number | null;
   benchmark_max_drawdown_pct: number | null;
   stress: StressWindowResult[];
+  holding_periods: HoldingPeriodStat[];
 }
 
 export interface ProxyNote {

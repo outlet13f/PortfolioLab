@@ -1,5 +1,5 @@
 import React from 'react';
-import type { EvidenceRun, PresetEvidence as Evidence, StressWindowResult } from './types';
+import type { CurrencyCode, EvidenceRun, PresetEvidence as Evidence, StressWindowResult } from './types';
 
 const ym = (iso: string) => iso.slice(0, 7).replace('-', '.');
 const pct = (v: number | null | undefined, digits = 1) => (v == null ? '–' : `${v.toFixed(digits)}%`);
@@ -89,6 +89,77 @@ const tableStyle: React.CSSProperties = {
   fontVariantNumeric: 'tabular-nums',
 };
 
+const START_AMOUNT: Record<CurrencyCode, number> = { KRW: 10_000_000, USD: 10_000 };
+
+function money(value: number, currency: CurrencyCode): string {
+  if (currency === 'USD') return `$${Math.round(value).toLocaleString('en-US')}`;
+  return `${Math.round(value / 10_000).toLocaleString('ko-KR')}만 원`;
+}
+
+/** "If you had 10M KRW at the peak": the worst drawdown and its recovery, in money. */
+function DrawdownInMoney({ run, currency }: { run: EvidenceRun; currency: CurrencyCode }) {
+  const start = START_AMOUNT[currency];
+  const low = start * (1 - run.max_drawdown_pct / 100);
+  const months = run.max_drawdown_recovery_months;
+  const recovery =
+    months == null
+      ? '아직 그 고점을 회복하지 못했습니다.'
+      : months < 1
+        ? '1개월 안에 회복했습니다.'
+        : `${Math.round(months)}개월 뒤 회복했습니다.`;
+  return (
+    <p style={{ margin: 0, fontSize: '0.8rem', lineHeight: 1.5 }}>
+      고점({ym(run.max_drawdown_peak_date)})에 <strong>{money(start, currency)}</strong>이던 자산이{' '}
+      {ym(run.max_drawdown_date)} 최저 <strong className="text-neg">{money(low, currency)}</strong>까지 줄었고, {recovery}
+    </p>
+  );
+}
+
+const signed = (v: number) => `${v > 0 ? '+' : ''}${v.toFixed(1)}%`;
+
+function HoldingPeriods({ run }: { run: EvidenceRun }) {
+  if (run.holding_periods.length === 0) return null;
+  // Shortest horizon from which every longer horizon also never ended in a loss.
+  const safeFrom = run.holding_periods.find((h, i, all) => all.slice(i).every((x) => x.loss_probability_pct === 0));
+  return (
+    <>
+      <table className="evidence-table" style={tableStyle}>
+        <caption style={{ textAlign: 'start', fontWeight: 600, fontSize: '0.78rem', paddingBlockEnd: '0.2rem' }}>
+          보유 기간별 손실 확률{run.data_kind === 'EXTENDED' ? ' (대체 데이터 기준)' : ''}
+          <div style={{ fontWeight: 400, color: 'var(--text-muted)', fontSize: '0.72rem' }}>
+            {ym(run.start_date)} 이후 아무 날에나 사서 그 기간 동안 들고 있었다면
+          </div>
+        </caption>
+        <thead>
+          <tr style={{ color: 'var(--text-muted)' }}>
+            <th scope="col" style={{ fontWeight: 500 }}>보유</th>
+            <th scope="col" style={{ fontWeight: 500 }}>손실 확률</th>
+            <th scope="col" style={{ fontWeight: 500 }}>최악</th>
+            <th scope="col" style={{ fontWeight: 500 }}>보통(연)</th>
+          </tr>
+        </thead>
+        <tbody>
+          {run.holding_periods.map((h) => (
+            <tr key={h.years}>
+              <th scope="row" style={{ fontWeight: 600 }}>
+                {h.years}년
+              </th>
+              <td className={h.loss_probability_pct > 0 ? 'text-neg' : 'text-pos'}>{h.loss_probability_pct.toFixed(0)}%</td>
+              <td className={h.worst_return_pct < 0 ? 'text-neg' : ''}>{signed(h.worst_return_pct)}</td>
+              <td>{signed(h.median_annual_return_pct)}</td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+      {safeFrom && (
+        <p style={{ margin: 0, fontSize: '0.76rem', color: 'var(--text-muted)' }}>
+          이 기간에는 {safeFrom.years}년 이상 보유했을 때 손실로 끝난 적이 없었습니다.
+        </p>
+      )}
+    </>
+  );
+}
+
 export function PresetEvidencePanel({ ev, loading }: { ev?: Evidence; loading: boolean }) {
   if (!ev) {
     return (
@@ -137,6 +208,8 @@ export function PresetEvidencePanel({ ev, loading }: { ev?: Evidence; loading: b
         )}
       </div>
 
+      <DrawdownInMoney run={stressRun} currency={ev.base_currency} />
+
       <table className="evidence-table" style={tableStyle}>
         <thead>
           <tr style={{ color: 'var(--text-muted)', textAlign: 'start' }}>
@@ -177,6 +250,8 @@ export function PresetEvidencePanel({ ev, loading }: { ev?: Evidence; loading: b
           ))}
         </tbody>
       </table>
+
+      <HoldingPeriods run={stressRun} />
 
       <details style={{ fontSize: '0.74rem', color: 'var(--text-muted)' }}>
         <summary style={{ cursor: 'pointer' }}>데이터 기간·출처 안내</summary>

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Callable
 
 from portfoliolab.catalog import CATALOG_BY_TICKER, PRESET_PORTFOLIOS, enrich_allocation
 from portfoliolab.models import (
@@ -125,11 +126,16 @@ def _score_recommendation(
     ):
         score -= 14
 
-    if item.expected_mdd_hint_pct <= profile.max_drawdown_limit + 1.0:
+    if item.mdd_pct <= profile.max_drawdown_limit + 1.0:
         score += 8
-        reasons.append(f"허용 낙폭(-{profile.max_drawdown_limit:.0f}%) 이내 리스크 설계")
+        if item.mdd_source == "ESTIMATE":
+            reasons.append(f"허용 낙폭(-{profile.max_drawdown_limit:.0f}%) 이내 리스크 설계")
+        else:
+            reasons.append(
+                f"과거 {item.mdd_years:.0f}년 최대 낙폭 -{item.mdd_pct:.0f}%로 허용 낙폭(-{profile.max_drawdown_limit:.0f}%) 이내"
+            )
     else:
-        over = item.expected_mdd_hint_pct - profile.max_drawdown_limit
+        over = item.mdd_pct - profile.max_drawdown_limit
         score -= min(18.0, over * 1.2)
 
     # 5. Dividend preference
@@ -157,15 +163,23 @@ def _score_recommendation(
     return clamped, reasons[:3]
 
 
+MddLookup = Callable[[], dict[str, tuple[float, str, float]]]
+
+
 class PortfolioDiscoveryService:
-    def __init__(self, storage: Storage) -> None:
+    def __init__(self, storage: Storage, mdd_lookup: MddLookup | None = None) -> None:
         self.storage = storage
+        # Preset key -> (backtested MDD %, MEASURED|EXTENDED, years); falls back to the hand-set estimate.
+        self.mdd_lookup = mdd_lookup
 
     def _build_all_items(self, profile: InvestorProfile, holdings: list[HoldingItem]) -> list[DiscoverPortfolioItem]:
         items: list[DiscoverPortfolioItem] = []
+        measured = self.mdd_lookup() if self.mdd_lookup else {}
 
         # 1. Curated Strategy Catalog
         for p in PRESET_PORTFOLIOS:
+            hint = float(p.get("expected_mdd_hint", 16.0))
+            mdd, mdd_source, mdd_years = measured.get(p["key"], (hint, "ESTIMATE", None))
             allocs = [enrich_allocation(AllocationItem(**a)) for a in p["allocations"]]
             eq_w, safe_w, est_div, m_focus, accounts = _analyze_allocations(allocs)
             card = DiscoverPortfolioItem(
@@ -182,7 +196,10 @@ class PortfolioDiscoveryService:
                 equity_weight_pct=eq_w,
                 safe_weight_pct=safe_w,
                 est_dividend_yield_pct=est_div,
-                expected_mdd_hint_pct=float(p.get("expected_mdd_hint", 16.0)),
+                expected_mdd_hint_pct=hint,
+                mdd_pct=mdd,
+                mdd_source=mdd_source,  # type: ignore[arg-type]
+                mdd_years=mdd_years,
                 base_currency=p["base_currency"],
                 benchmark=p["benchmark"],
                 rebalance_freq=p["rebalance_freq"],
@@ -225,6 +242,7 @@ class PortfolioDiscoveryService:
             safe_weight_pct=safe_w,
             est_dividend_yield_pct=est_div,
             expected_mdd_hint_pct=mdd_guess,
+            mdd_pct=mdd_guess,
             base_currency=sp.base_currency,
             benchmark=sp.benchmark,
             rebalance_freq=sp.rebalance_freq,
@@ -279,7 +297,7 @@ class PortfolioDiscoveryService:
         if req.sort_by == "DIVIDEND":
             filtered.sort(key=lambda x: (-x.est_dividend_yield_pct, -x.match_score))
         elif req.sort_by == "LOW_RISK":
-            filtered.sort(key=lambda x: (x.expected_mdd_hint_pct, -x.match_score))
+            filtered.sort(key=lambda x: (x.mdd_pct, -x.match_score))
         elif req.sort_by == "EQUITY_HIGH":
             filtered.sort(key=lambda x: (-x.equity_weight_pct, -x.match_score))
         else:  # MATCH

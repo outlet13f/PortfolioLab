@@ -358,3 +358,48 @@ def test_preset_evidence_stress_and_proxy_extension(tmp_path: Path) -> None:
     svc._thread.join(timeout=5)  # type: ignore[union-attr]
     second = svc.get()
     assert second.status == "ready" and second.items[0].key == "t"
+
+
+def test_drawdown_path_holding_periods_and_measured_matching(tmp_path: Path) -> None:
+    from portfoliolab.discovery import PortfolioDiscoveryService
+    from portfoliolab.evidence import PresetEvidenceService, holding_period_stats, max_drawdown_path
+    from portfoliolab.models import DiscoverRequest, EvidenceRun, PresetEvidence
+
+    # worst drawdown: peak on day 2, trough on day 3, peak regained on day 5
+    dates = pd.bdate_range("2024-01-01", periods=6)
+    peak, trough, rec, months = max_drawdown_path(dates, np.array([1.0, 1.1, 1.2, 0.9, 1.1, 1.25]))
+    assert (peak, trough, rec) == ("2024-01-03", "2024-01-04", "2024-01-08")
+    assert months is not None and months < 1
+
+    # holding periods: steady growth never loses over 1 year; too little history skips longer horizons
+    twr = np.cumprod(np.full(252 * 3, 1.0003))
+    stats = {s.years: s for s in holding_period_stats(twr)}
+    assert set(stats) == {1}
+    assert stats[1].loss_probability_pct == 0.0 and stats[1].samples == 252 * 2
+    falling = np.cumprod(np.full(252 * 3, 0.9997))
+    assert holding_period_stats(falling)[0].loss_probability_pct == 100.0
+
+    # matching: long history uses the backtested MDD; short history never scores below the estimate
+    def run(mdd: float, years: float) -> EvidenceRun:
+        return EvidenceRun(
+            data_kind="EXTENDED", start_date="2014-01-01", end_date="2026-01-01", years=years, cagr_pct=7.0,
+            max_drawdown_pct=mdd, max_drawdown_date="2020-03-23", volatility_pct=10.0, sharpe_ratio=0.5,
+        )
+
+    svc = PresetEvidenceService(market=None)  # type: ignore[arg-type]
+    svc._items = [
+        PresetEvidence(key="all-weather-us", preset_id=-7, name="a", base_currency="USD", expected_mdd_hint_pct=12.0, extended=run(23.7, 15.0)),
+        PresetEvidence(key="kr-k-allweather", preset_id=-4, name="b", base_currency="KRW", expected_mdd_hint_pct=10.0, measured=run(4.0, 3.5)),
+    ]
+    lookup = svc.matching_mdd()
+    assert lookup["all-weather-us"][0] == 23.7
+    assert lookup["kr-k-allweather"][:2] == (10.0, "ESTIMATE")
+
+    app = create_app(db_path=tmp_path / "test.db")
+    discovery = PortfolioDiscoveryService(app.state.storage, mdd_lookup=svc.matching_mdd)
+    req = DiscoverRequest(profile=InvestorProfile(max_drawdown_limit=15.0, risk_tolerance="CONSERVATIVE"))
+    items = {i.key: i for i in discovery.discover(req).results}
+    aw = items["preset:all-weather-us"]
+    assert aw.mdd_pct == 23.7 and aw.mdd_source == "EXTENDED" and aw.expected_mdd_hint_pct == 12.0
+    assert not any("허용 낙폭" in r for r in aw.match_reasons)
+    assert items["preset:permanent-4x25"].mdd_source == "ESTIMATE"

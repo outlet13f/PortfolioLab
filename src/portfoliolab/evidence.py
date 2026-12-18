@@ -22,6 +22,7 @@ from portfoliolab.models import (
     AllocationItem,
     BacktestRequest,
     EvidenceRun,
+    HoldingPeriodStat,
     PresetEvidence,
     PresetEvidenceResponse,
     ProxyNote,
@@ -34,6 +35,10 @@ logger = logging.getLogger(__name__)
 EVIDENCE_TTL = timedelta(hours=12)
 LOOKBACK_YEARS = 20
 MIN_EXTENSION_DAYS = 365
+HOLDING_YEARS = (1, 3, 5, 10)
+TRADING_DAYS = 252
+# With less history than this the backtested MDD has not seen a real crisis: never score below the estimate.
+SHORT_HISTORY_YEARS = 5.0
 
 
 @dataclass(frozen=True)
@@ -150,6 +155,46 @@ def _window_stats(twr: pd.Series, window: StressWindow) -> tuple[float, float, f
     return round(float(dd.min()) * 100.0, 2), round(window_ret * 100.0, 2), months, recovered
 
 
+def max_drawdown_path(dates: pd.DatetimeIndex, twr: np.ndarray) -> tuple[str, str, str | None, float | None]:
+    """Peak date, trough date, recovery date and months from trough to regaining the peak, for the worst drawdown."""
+    series = pd.Series(twr, index=dates)
+    running_peak = series.cummax()
+    trough = (series / running_peak - 1.0).idxmin()
+    peak_value = float(running_peak.loc[trough])
+    peak_date = series[: trough][series[: trough] >= peak_value].index[0]
+    regained = series[(series.index > trough) & (series >= peak_value)]
+    if regained.empty:
+        return peak_date.strftime("%Y-%m-%d"), trough.strftime("%Y-%m-%d"), None, None
+    rec = regained.index[0]
+    return (
+        peak_date.strftime("%Y-%m-%d"),
+        trough.strftime("%Y-%m-%d"),
+        rec.strftime("%Y-%m-%d"),
+        round((rec - trough).days / 30.44, 1),
+    )
+
+
+def holding_period_stats(twr: np.ndarray) -> list[HoldingPeriodStat]:
+    """For every possible start day: the return after holding N years. Skipped without a year of start days."""
+    out: list[HoldingPeriodStat] = []
+    for years in HOLDING_YEARS:
+        h = years * TRADING_DAYS
+        samples = len(twr) - h
+        if samples < TRADING_DAYS:
+            continue
+        ratios = twr[h:] / twr[:-h]
+        out.append(
+            HoldingPeriodStat(
+                years=years,
+                samples=int(samples),
+                loss_probability_pct=round(float(np.mean(ratios < 1.0)) * 100.0, 1),
+                worst_return_pct=round((float(ratios.min()) - 1.0) * 100.0, 1),
+                median_annual_return_pct=round((float(np.median(ratios)) ** (1.0 / years) - 1.0) * 100.0, 1),
+            )
+        )
+    return out
+
+
 def stress_results(dates: pd.DatetimeIndex, port_twr: np.ndarray, bench_twr: np.ndarray | None) -> list[StressWindowResult]:
     p_series = pd.Series(port_twr, index=dates)
     b_series = pd.Series(bench_twr, index=dates) if bench_twr is not None else None
@@ -169,7 +214,7 @@ def stress_results(dates: pd.DatetimeIndex, port_twr: np.ndarray, bench_twr: np.
 def to_evidence_run(run: DailyBacktest, kind: str) -> EvidenceRun:
     m = run.port_metrics
     dates = run.asset_prices.index
-    dd = QuantEngine._drawdown_pct(run.port_twr)
+    peak_date, trough_date, rec_date, rec_months = max_drawdown_path(dates, run.port_twr)
     return EvidenceRun(
         data_kind=kind,  # type: ignore[arg-type]
         start_date=m.start_date,
@@ -177,7 +222,10 @@ def to_evidence_run(run: DailyBacktest, kind: str) -> EvidenceRun:
         years=round((dates[-1] - dates[0]).days / 365.25, 1),
         cagr_pct=m.cagr_pct,
         max_drawdown_pct=m.max_drawdown_pct,
-        max_drawdown_date=dates[int(np.argmin(dd))].strftime("%Y-%m-%d"),
+        max_drawdown_date=trough_date,
+        max_drawdown_peak_date=peak_date,
+        max_drawdown_recovery_date=rec_date,
+        max_drawdown_recovery_months=rec_months,
         volatility_pct=m.volatility_pct,
         sharpe_ratio=m.sharpe_ratio,
         worst_year_pct=m.worst_year_pct,
@@ -185,6 +233,7 @@ def to_evidence_run(run: DailyBacktest, kind: str) -> EvidenceRun:
         benchmark_cagr_pct=run.bench_metrics.cagr_pct if run.bench_metrics else None,
         benchmark_max_drawdown_pct=run.bench_metrics.max_drawdown_pct if run.bench_metrics else None,
         stress=stress_results(dates, run.port_twr, run.bench_twr),
+        holding_periods=holding_period_stats(run.port_twr),
     )
 
 
@@ -262,6 +311,21 @@ class PresetEvidenceService:
                 self._computed_at = datetime.now(UTC)
         except Exception:
             logger.exception("preset evidence computation failed")
+
+    def matching_mdd(self) -> dict[str, tuple[float, str, float]]:
+        """Preset key -> (MDD %, MEASURED|EXTENDED, years) from whatever has been computed, without starting work."""
+        with self._lock:
+            items = list(self._items)
+        out: dict[str, tuple[float, str, float]] = {}
+        for ev in items:
+            run = ev.extended or ev.measured
+            if run is None:
+                continue
+            if run.years < SHORT_HISTORY_YEARS and ev.expected_mdd_hint_pct > run.max_drawdown_pct:
+                out[ev.key] = (ev.expected_mdd_hint_pct, "ESTIMATE", run.years)
+            else:
+                out[ev.key] = (run.max_drawdown_pct, run.data_kind, run.years)
+        return out
 
     def get(self) -> PresetEvidenceResponse:
         with self._lock:

@@ -52,8 +52,8 @@ def create_app(db_path: Path | str | None = None) -> FastAPI:
     quant = QuantEngine(market=market)
     rebalancer = RebalanceCalculator(market=market)
     advisor = AIAdvisorService(quant=quant)
-    discovery = PortfolioDiscoveryService(storage=storage)
     evidence = PresetEvidenceService(market=market)
+    discovery = PortfolioDiscoveryService(storage=storage, mdd_lookup=evidence.matching_mdd)
 
     app = FastAPI(
         title="PortfolioLab API",
