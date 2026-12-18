@@ -1,0 +1,249 @@
+export type AssetClass =
+  | 'US_EQUITY'
+  | 'KR_EQUITY'
+  | 'GLOBAL_EQUITY'
+  | 'BOND'
+  | 'GOLD_COMMODITY'
+  | 'REIT'
+  | 'CASH_SHORT';
+
+export type MarketType = 'US' | 'KR';
+export type CurrencyCode = 'USD' | 'KRW';
+export type AccountType = 'GENERAL' | 'PENSION' | 'ISA' | 'IRP';
+export type RebalanceFreq = 'NONE' | 'MONTHLY' | 'QUARTERLY' | 'YEARLY' | 'BAND_5';
+export type AIProviderType = 'auto' | 'gemini' | 'claude' | 'rule';
+
+export interface InstrumentInfo {
+  ticker: string;
+  name: string;
+  market: MarketType;
+  currency: CurrencyCode;
+  asset_class: AssetClass;
+  expense_ratio?: number | null;
+  dividend_yield_est?: number | null;
+  description: string;
+}
+
+export interface AllocationItem {
+  ticker: string;
+  name: string;
+  market: MarketType;
+  currency: CurrencyCode;
+  asset_class: AssetClass;
+  weight: number;
+  rationale: string;
+}
+
+export interface InvestorProfile {
+  goal: 'GROWTH' | 'BALANCED' | 'RETIREMENT' | 'DIVIDEND';
+  horizon_years: number;
+  risk_tolerance: 'CONSERVATIVE' | 'MODERATE' | 'AGGRESSIVE';
+  max_drawdown_limit: number;
+  initial_capital: number;
+  monthly_contribution: number;
+  base_currency: CurrencyCode;
+  market_preference: 'US_ONLY' | 'KR_ONLY' | 'MIXED';
+  account_type: AccountType;
+  dividend_preference: 'LOW' | 'MEDIUM' | 'HIGH';
+  notes: string;
+}
+
+export interface PortfolioRecord {
+  id?: number | null;
+  name: string;
+  description: string;
+  base_currency: CurrencyCode;
+  benchmark: string;
+  rebalance_freq: RebalanceFreq;
+  allocations: AllocationItem[];
+  profile?: InvestorProfile | null;
+  created_at?: string | null;
+  updated_at?: string | null;
+}
+
+export interface HoldingItem {
+  id?: number | null;
+  ticker: string;
+  name: string;
+  market: MarketType;
+  currency: CurrencyCode;
+  account_type: AccountType;
+  quantity: number;
+  avg_cost: number;
+  current_price?: number | null;
+}
+
+export interface BacktestMetrics {
+  start_date: string;
+  end_date: string;
+  trading_days: number;
+  initial_capital: number;
+  total_invested: number;
+  final_value: number;
+  total_return_pct: number;
+  cagr_pct: number;
+  volatility_pct: number;
+  max_drawdown_pct: number;
+  sharpe_ratio: number;
+  sortino_ratio: number;
+  best_year_pct?: number | null;
+  worst_year_pct?: number | null;
+  est_dividend_yield_pct: number;
+}
+
+export interface BacktestResponse {
+  base_currency: CurrencyCode;
+  fx_rate_used: number;
+  portfolio_metrics: BacktestMetrics;
+  benchmark_ticker: string;
+  benchmark_metrics?: BacktestMetrics | null;
+  equity_curve: Array<Record<string, number | string>>;
+  drawdown_curve: Array<Record<string, number | string>>;
+  annual_returns: Array<Record<string, number>>;
+  correlation_matrix: Record<string, Record<string, number>>;
+  individual_stats: Array<Record<string, number | string>>;
+  warnings: string[];
+}
+
+export interface RebalanceAction {
+  ticker: string;
+  name: string;
+  market: MarketType;
+  currency: CurrencyCode;
+  current_qty: number;
+  price_native: number;
+  price_base: number;
+  current_value_base: number;
+  current_weight_pct: number;
+  target_weight_pct: number;
+  drift_pct: number;
+  target_value_base: number;
+  delta_shares: number;
+  action: 'BUY' | 'SELL' | 'HOLD';
+  trade_amount_native: number;
+  trade_amount_base: number;
+  post_value_base: number;
+  post_weight_pct: number;
+}
+
+export interface RebalanceResponse {
+  base_currency: CurrencyCode;
+  fx_usdkrw: number;
+  current_holdings_value: number;
+  additional_cash: number;
+  total_portfolio_budget: number;
+  estimated_cash_remaining: number;
+  buy_only: boolean;
+  actions: RebalanceAction[];
+  unmapped_holdings: RebalanceAction[];
+}
+
+export interface InterviewMessage {
+  role: 'user' | 'assistant';
+  content: string;
+}
+
+export interface PortfolioProposal {
+  title: string;
+  style_tag: string;
+  summary: string;
+  rebalance_freq: RebalanceFreq;
+  benchmark: string;
+  allocations: AllocationItem[];
+  key_risks: string[];
+  metrics?: BacktestMetrics | null;
+}
+
+export interface AIDesignResponse {
+  provider_used: string;
+  advisor_commentary: string;
+  follow_up_questions: string[];
+  proposals: PortfolioProposal[];
+}
+
+export interface ModelOption {
+  value: string;
+  label: string;
+}
+
+export interface SimulationYearPoint {
+  year: number;
+  invested: number;
+  p10: number;
+  p25: number;
+  p50: number;
+  p75: number;
+  p90: number;
+  real_p50: number;
+  est_monthly_dividend_p50: number;
+}
+
+export interface SimulationSummary {
+  horizon_years: number;
+  num_paths: number;
+  expected_annual_return_pct: number;
+  expected_volatility_pct: number;
+  est_dividend_yield_pct: number;
+  total_invested: number;
+  final_p10: number;
+  final_p50: number;
+  final_p90: number;
+  real_final_p50: number;
+  est_monthly_dividend_p50: number;
+  est_safe_withdrawal_monthly_p50: number;
+  goal_amount: number;
+  goal_achievement_prob_pct: number;
+  expected_goal_year?: number | null;
+}
+
+export interface SimulationResponse {
+  base_currency: CurrencyCode;
+  fx_rate_used: number;
+  summary: SimulationSummary;
+  yearly_projections: SimulationYearPoint[];
+  warnings: string[];
+}
+
+export interface DiscoverPortfolioItem {
+  key: string;
+  source: 'CATALOG' | 'SAVED';
+  saved_id?: number | null;
+  name: string;
+  guru_or_theme: string;
+  description: string;
+  tags: string[];
+  goal: 'GROWTH' | 'BALANCED' | 'RETIREMENT' | 'DIVIDEND';
+  risk_level: 'CONSERVATIVE' | 'MODERATE' | 'AGGRESSIVE';
+  market_focus: 'KR' | 'US' | 'MIXED';
+  compatible_accounts: AccountType[];
+  equity_weight_pct: number;
+  safe_weight_pct: number;
+  est_dividend_yield_pct: number;
+  expected_mdd_hint_pct: number;
+  base_currency: CurrencyCode;
+  benchmark: string;
+  rebalance_freq: RebalanceFreq;
+  allocations: AllocationItem[];
+  match_score: number;
+  match_reasons: string[];
+}
+
+export interface DiscoverResponse {
+  total_count: number;
+  top_recommendations: DiscoverPortfolioItem[];
+  results: DiscoverPortfolioItem[];
+}
+
+export interface HealthStatus {
+  status: string;
+  ai_providers: Record<
+    string,
+    {
+      available: boolean;
+      command: string;
+      models?: ModelOption[];
+      default_model?: string;
+    }
+  >;
+  fx_usdkrw: number;
+}

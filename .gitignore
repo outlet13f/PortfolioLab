@@ -1,0 +1,25 @@
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+dist/
+build/
+
+# Local SQLite database & user portfolio/holdings cache
+data/
+*.db
+*.db-journal
+*.db-wal
+*.sqlite3
+
+# Frontend build dependencies
+frontend/node_modules/
+frontend/.vite/
+
+# Environment & OS files
+.env
+.env.*
+.DS_Store

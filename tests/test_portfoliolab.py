@@ -1,0 +1,301 @@
+from __future__ import annotations
+
+import math
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+from fastapi.testclient import TestClient
+
+from portfoliolab.ai_advisor import _extract_json_object, get_cli_availability, resolve_gemini_command
+from portfoliolab.api import create_app
+from portfoliolab.market import FX_TICKER
+from portfoliolab.models import (
+    AIDesignRequest,
+    AllocationItem,
+    BacktestRequest,
+    HoldingItem,
+    InvestorProfile,
+    OptimizeRequest,
+    RebalanceRequest,
+)
+from portfoliolab.rebalance import parse_holdings_csv
+
+
+def _seed_synthetic_market(app_client: TestClient) -> None:
+    storage = app_client.app.state.storage  # type: ignore[attr-defined]
+    dates = pd.date_range("2021-01-04", periods=800, freq="B")
+    rng = np.random.default_rng(42)
+
+    def make_series(start_px: float, drift: float, vol: float) -> dict[str, float]:
+        rets = rng.normal(drift / 252.0, vol / math.sqrt(252.0), size=len(dates))
+        prices = start_px * np.cumprod(1.0 + rets)
+        return {dt.strftime("%Y-%m-%d"): round(float(px), 4) for dt, px in zip(dates, prices, strict=True)}
+
+    storage.save_cached_prices("SPY", make_series(380.0, 0.11, 0.16))
+    storage.save_cached_prices("VOO", make_series(350.0, 0.11, 0.16))
+    storage.save_cached_prices("QQQ", make_series(310.0, 0.14, 0.22))
+    storage.save_cached_prices("SCHD", make_series(70.0, 0.09, 0.14))
+    storage.save_cached_prices("IEF", make_series(115.0, 0.02, 0.07))
+    storage.save_cached_prices("TLT", make_series(140.0, 0.01, 0.15))
+    storage.save_cached_prices("GLD", make_series(175.0, 0.08, 0.13))
+    storage.save_cached_prices("SGOV", make_series(100.0, 0.04, 0.01))
+    storage.save_cached_prices("VTI", make_series(200.0, 0.11, 0.16))
+    storage.save_cached_prices("VXUS", make_series(60.0, 0.06, 0.15))
+    storage.save_cached_prices("VIG", make_series(150.0, 0.09, 0.14))
+    storage.save_cached_prices("JEPI", make_series(55.0, 0.07, 0.11))
+
+    # Korean listed ETFs
+    storage.save_cached_prices("360750", make_series(11000.0, 0.13, 0.15))
+    storage.save_cached_prices("458730", make_series(10000.0, 0.10, 0.13))
+    storage.save_cached_prices("133690", make_series(65000.0, 0.15, 0.21))
+    storage.save_cached_prices("305080", make_series(11500.0, 0.03, 0.08))
+    storage.save_cached_prices("365780", make_series(105000.0, 0.03, 0.06))
+    storage.save_cached_prices("411060", make_series(12000.0, 0.09, 0.12))
+    storage.save_cached_prices("459580", make_series(1000000.0, 0.035, 0.005))
+    storage.save_cached_prices("329200", make_series(5200.0, 0.06, 0.11))
+    storage.save_cached_prices("453850", make_series(10200.0, 0.04, 0.13))
+    storage.save_cached_prices("069500", make_series(32000.0, 0.05, 0.17))
+    storage.save_cached_prices(FX_TICKER, make_series(1200.0, 0.04, 0.07))
+
+
+def test_backtest_and_multi_currency_dca(tmp_path: Path) -> None:
+    app = create_app(db_path=tmp_path / "test.db")
+    client = TestClient(app)
+    _seed_synthetic_market(client)
+
+    req = BacktestRequest(
+        allocations=[
+            AllocationItem(ticker="SPY", weight=50),
+            AllocationItem(ticker="360750", weight=30),
+            AllocationItem(ticker="IEF", weight=20),
+        ],
+        start_date="2021-02-01",
+        end_date="2024-01-25",
+        initial_capital=10_000_000,
+        monthly_contribution=500_000,
+        base_currency="KRW",
+        rebalance_freq="QUARTERLY",
+        benchmark="SPY",
+    )
+    resp = client.post("/api/backtest", json=req.model_dump())
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data["base_currency"] == "KRW"
+    assert data["portfolio_metrics"]["total_invested"] > 10_000_000
+    assert data["portfolio_metrics"]["trading_days"] > 500
+    assert data["benchmark_metrics"] is not None
+    assert "SPY" in data["correlation_matrix"]
+    assert len(data["individual_stats"]) == 3
+
+
+def test_weight_optimization_with_lock(tmp_path: Path) -> None:
+    app = create_app(db_path=tmp_path / "test.db")
+    client = TestClient(app)
+    _seed_synthetic_market(client)
+
+    quant = app.state.quant
+    opt_items = quant.optimize_weights(
+        OptimizeRequest(
+            allocations=[
+                AllocationItem(ticker="SPY", weight=25),
+                AllocationItem(ticker="IEF", weight=25),
+                AllocationItem(ticker="GLD", weight=25),
+                AllocationItem(ticker="SGOV", weight=25),
+            ],
+            method="MIN_VOL",
+            lookback_years=3,
+            base_currency="USD",
+            locked_tickers={"SPY": 30.0},
+        )
+    )
+    weights = {i.ticker: i.weight for i in opt_items}
+    assert weights["SPY"] == 30.0
+    assert abs(sum(weights.values()) - 100.0) < 0.05
+
+
+def test_rebalance_standard_and_buy_only(tmp_path: Path) -> None:
+    app = create_app(db_path=tmp_path / "test.db")
+    client = TestClient(app)
+    _seed_synthetic_market(client)
+
+    allocs = [
+        AllocationItem(ticker="360750", weight=60),
+        AllocationItem(ticker="305080", weight=40),
+    ]
+    holdings = [
+        HoldingItem(ticker="360750", quantity=100, avg_cost=10000, current_price=15000),
+        HoldingItem(ticker="305080", quantity=10, avg_cost=11000, current_price=10000),
+    ]
+
+    # Buy-only mode: must never generate SELL orders
+    buy_only_res = app.state.rebalancer.calculate(
+        RebalanceRequest(
+            allocations=allocs,
+            holdings=holdings,
+            additional_cash=1_000_000,
+            base_currency="KRW",
+            buy_only=True,
+        )
+    )
+    assert all(a.delta_shares >= 0 for a in buy_only_res.actions)
+    bond_act = next(a for a in buy_only_res.actions if a.ticker == "305080")
+    assert bond_act.action == "BUY"
+    assert bond_act.delta_shares > 0
+
+    # Standard mode: overweight 360750 should be sold if additional_cash is 0
+    std_res = app.state.rebalancer.calculate(
+        RebalanceRequest(
+            allocations=allocs,
+            holdings=holdings,
+            additional_cash=0,
+            base_currency="KRW",
+            buy_only=False,
+        )
+    )
+    eq_act = next(a for a in std_res.actions if a.ticker == "360750")
+    assert eq_act.action == "SELL"
+    assert eq_act.delta_shares < 0
+
+
+def test_csv_parser_cp949_and_utf8() -> None:
+    kr_csv = "종목코드,종목명,보유수량,평균단가,계좌구분\nA360750,TIGER 미국S&P500,\"1,250\",\"15,400\",연금저축\nSPY,SPDR S&P 500,12,480.5,일반\n"
+    items = parse_holdings_csv(kr_csv.encode("cp949"))
+    assert len(items) == 2
+    assert items[0].ticker == "360750"
+    assert items[0].quantity == 1250
+    assert items[0].account_type == "PENSION"
+    assert items[1].ticker == "SPY"
+    assert items[1].currency == "USD"
+
+
+def test_ai_design_rule_engine_and_cli_helpers(tmp_path: Path) -> None:
+    app = create_app(db_path=tmp_path / "test.db")
+    client = TestClient(app)
+    _seed_synthetic_market(client)
+
+    parsed = _extract_json_object("결과입니다:\n```json\n{\"proposals\": [], \"advisor_commentary\": \"ok\"}\n```")
+    assert parsed["advisor_commentary"] == "ok"
+
+    avail = get_cli_availability()
+    assert avail["rule"]["available"] is True
+    assert any(m["value"] == "gemini-3-flash" for m in avail["gemini"]["models"])
+    assert any(m["value"] == "sonnet" for m in avail["claude"]["models"])
+    # Check gemini command resolver handles environment cleanly
+    gem_cmd = resolve_gemini_command()
+    assert gem_cmd is None or isinstance(gem_cmd, list)
+
+    req = AIDesignRequest(
+        profile=InvestorProfile(
+            goal="RETIREMENT",
+            account_type="PENSION",
+            market_preference="KR_ONLY",
+            risk_tolerance="MODERATE",
+            max_drawdown_limit=15,
+            base_currency="KRW",
+        ),
+        provider="rule",
+        gemini_model="gemini-3-pro",
+        claude_model="opus",
+    )
+    resp = client.post("/api/ai/design", json=req.model_dump())
+    assert resp.status_code == 200
+    body = resp.json()
+    assert len(body["proposals"]) == 3
+    for prop in body["proposals"]:
+        assert abs(sum(a["weight"] for a in prop["allocations"]) - 100.0) < 0.05
+        # Pension account must only recommend KR-listed ETFs
+        assert all(a["market"] == "KR" for a in prop["allocations"])
+        assert prop["metrics"] is not None
+
+
+def test_portfolio_crud_and_exports(tmp_path: Path) -> None:
+    app = create_app(db_path=tmp_path / "test.db")
+    client = TestClient(app)
+    _seed_synthetic_market(client)
+
+    presets = client.get("/api/presets").json()
+    assert len(presets) >= 5
+
+    saved = client.post(
+        "/api/portfolios",
+        json={
+            "name": "테스트 포트폴리오",
+            "description": "단위 테스트용",
+            "base_currency": "KRW",
+            "benchmark": "360750",
+            "rebalance_freq": "QUARTERLY",
+            "allocations": [{"ticker": "360750", "weight": 70}, {"ticker": "305080", "weight": 30}],
+        },
+    )
+    assert saved.status_code == 200
+    pf = saved.json()
+    assert pf["id"] > 0
+
+    md_resp = client.post("/api/export/markdown", json={"portfolio": pf})
+    assert md_resp.status_code == 200
+    assert "테스트 포트폴리오" in md_resp.text
+
+
+def test_monte_carlo_future_simulation(tmp_path: Path) -> None:
+    app = create_app(db_path=tmp_path / "test.db")
+    client = TestClient(app)
+    _seed_synthetic_market(client)
+
+    sim_resp = client.post(
+        "/api/simulate",
+        json={
+            "allocations": [{"ticker": "360750", "weight": 60}, {"ticker": "305080", "weight": 40}],
+            "horizon_years": 10,
+            "lookback_years": 3,
+            "initial_capital": 20_000_000,
+            "monthly_contribution": 1_000_000,
+            "annual_contribution_growth_pct": 3.0,
+            "inflation_pct": 2.5,
+            "goal_amount": 200_000_000,
+            "base_currency": "KRW",
+            "num_paths": 500,
+        },
+    )
+    assert sim_resp.status_code == 200
+    body = sim_resp.json()
+    s = body["summary"]
+    assert s["horizon_years"] == 10
+    assert s["final_p10"] <= s["final_p50"] <= s["final_p90"]
+    assert s["real_final_p50"] < s["final_p50"]
+    assert len(body["yearly_projections"]) == 11
+    assert 0.0 <= s["goal_achievement_prob_pct"] <= 100.0
+
+
+def test_portfolio_discovery_search_and_recommendation(tmp_path: Path) -> None:
+    app = create_app(db_path=tmp_path / "test.db")
+    client = TestClient(app)
+
+    # 1. IRP account recommendation: top pick must be IRP-compatible (KR-listed + >=30% safe bond/cash)
+    irp_resp = client.post(
+        "/api/portfolios/discover",
+        json={
+            "account_filter": "IRP",
+            "profile": {
+                "goal": "RETIREMENT",
+                "account_type": "IRP",
+                "risk_tolerance": "MODERATE",
+                "max_drawdown_limit": 18,
+            },
+        },
+    )
+    assert irp_resp.status_code == 200
+    irp_data = irp_resp.json()
+    assert irp_data["total_count"] >= 2
+    assert all("IRP" in item["compatible_accounts"] for item in irp_data["results"])
+    assert "IRP" in irp_data["top_recommendations"][0]["compatible_accounts"]
+
+    # 2. Keyword search by guru or ticker ("워런 버핏" / "SCHD")
+    buffett_resp = client.post("/api/portfolios/discover", json={"query": "워런 버핏"})
+    assert buffett_resp.status_code == 200
+    assert buffett_resp.json()["total_count"] == 1
+    assert "90/10" in buffett_resp.json()["results"][0]["name"]
+
+    schd_resp = client.post("/api/portfolios/discover", json={"query": "SCHD"})
+    assert schd_resp.status_code == 200
+    assert schd_resp.json()["total_count"] >= 2

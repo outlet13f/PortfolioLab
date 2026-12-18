@@ -1,0 +1,293 @@
+from __future__ import annotations
+
+from typing import Literal
+
+from pydantic import BaseModel, Field
+
+AssetClass = Literal["US_EQUITY", "KR_EQUITY", "GLOBAL_EQUITY", "BOND", "GOLD_COMMODITY", "REIT", "CASH_SHORT"]
+MarketType = Literal["US", "KR"]
+CurrencyCode = Literal["USD", "KRW"]
+AccountType = Literal["GENERAL", "PENSION", "ISA", "IRP"]
+RebalanceFreq = Literal["NONE", "MONTHLY", "QUARTERLY", "YEARLY", "BAND_5"]
+AIProviderType = Literal["auto", "gemini", "claude", "rule"]
+
+
+class InstrumentInfo(BaseModel):
+    ticker: str = Field(..., description="Normalized ticker (e.g. SPY, 360750)")
+    name: str
+    market: MarketType
+    currency: CurrencyCode
+    asset_class: AssetClass = "US_EQUITY"
+    expense_ratio: float | None = None
+    dividend_yield_est: float | None = None
+    description: str = ""
+
+
+class AllocationItem(BaseModel):
+    ticker: str
+    name: str = ""
+    market: MarketType = "US"
+    currency: CurrencyCode = "USD"
+    asset_class: AssetClass = "US_EQUITY"
+    weight: float = Field(..., ge=0.0, le=100.0, description="Target percentage weight (0~100)")
+    rationale: str = ""
+
+
+class InvestorProfile(BaseModel):
+    goal: Literal["GROWTH", "BALANCED", "RETIREMENT", "DIVIDEND"] = "BALANCED"
+    horizon_years: int = Field(10, ge=1, le=50)
+    risk_tolerance: Literal["CONSERVATIVE", "MODERATE", "AGGRESSIVE"] = "MODERATE"
+    max_drawdown_limit: float = Field(20.0, ge=5.0, le=60.0, description="Acceptable MDD % (positive number)")
+    initial_capital: float = Field(10_000_000, ge=0)
+    monthly_contribution: float = Field(500_000, ge=0)
+    base_currency: CurrencyCode = "KRW"
+    market_preference: Literal["US_ONLY", "KR_ONLY", "MIXED"] = "MIXED"
+    account_type: AccountType = "GENERAL"
+    dividend_preference: Literal["LOW", "MEDIUM", "HIGH"] = "MEDIUM"
+    notes: str = ""
+
+
+class PortfolioRecord(BaseModel):
+    id: int | None = None
+    name: str
+    description: str = ""
+    base_currency: CurrencyCode = "KRW"
+    benchmark: str = "SPY"
+    rebalance_freq: RebalanceFreq = "QUARTERLY"
+    allocations: list[AllocationItem]
+    profile: InvestorProfile | None = None
+    created_at: str | None = None
+    updated_at: str | None = None
+
+
+class HoldingItem(BaseModel):
+    id: int | None = None
+    ticker: str
+    name: str = ""
+    market: MarketType = "US"
+    currency: CurrencyCode = "USD"
+    account_type: AccountType = "GENERAL"
+    quantity: float = Field(..., ge=0)
+    avg_cost: float = Field(0.0, ge=0)
+    current_price: float | None = None
+
+
+class BacktestRequest(BaseModel):
+    allocations: list[AllocationItem]
+    start_date: str | None = None
+    end_date: str | None = None
+    lookback_years: int = Field(5, ge=1, le=20)
+    initial_capital: float = Field(10_000_000, gt=0)
+    monthly_contribution: float = Field(0.0, ge=0)
+    base_currency: CurrencyCode = "KRW"
+    rebalance_freq: RebalanceFreq = "QUARTERLY"
+    benchmark: str = "SPY"
+    fee_bps: float = Field(10.0, ge=0.0, le=200.0, description="Transaction cost in basis points")
+
+
+class BacktestMetrics(BaseModel):
+    start_date: str
+    end_date: str
+    trading_days: int
+    initial_capital: float
+    total_invested: float
+    final_value: float
+    total_return_pct: float
+    cagr_pct: float
+    volatility_pct: float
+    max_drawdown_pct: float
+    sharpe_ratio: float
+    sortino_ratio: float
+    best_year_pct: float | None = None
+    worst_year_pct: float | None = None
+    est_dividend_yield_pct: float = 0.0
+
+
+class BacktestResponse(BaseModel):
+    base_currency: CurrencyCode
+    fx_rate_used: float
+    portfolio_metrics: BacktestMetrics
+    benchmark_ticker: str
+    benchmark_metrics: BacktestMetrics | None = None
+    equity_curve: list[dict[str, float | str]]
+    drawdown_curve: list[dict[str, float | str]]
+    annual_returns: list[dict[str, float | int]]
+    correlation_matrix: dict[str, dict[str, float]]
+    individual_stats: list[dict[str, float | str]]
+    warnings: list[str] = []
+
+
+class OptimizeRequest(BaseModel):
+    allocations: list[AllocationItem]
+    method: Literal["EQUAL", "INVERSE_VOL", "MAX_SHARPE", "MIN_VOL"] = "MAX_SHARPE"
+    lookback_years: int = Field(5, ge=1, le=15)
+    base_currency: CurrencyCode = "KRW"
+    locked_tickers: dict[str, float] = Field(default_factory=dict, description="Ticker -> locked % weight")
+    min_weight: float = Field(2.0, ge=0.0, le=50.0)
+    max_weight: float = Field(60.0, ge=10.0, le=100.0)
+
+
+class RebalanceRequest(BaseModel):
+    allocations: list[AllocationItem]
+    holdings: list[HoldingItem]
+    additional_cash: float = Field(0.0, ge=0.0, description="New cash added in base_currency")
+    base_currency: CurrencyCode = "KRW"
+    buy_only: bool = Field(False, description="If true, only allocate new cash / excess cash without selling")
+
+
+class RebalanceAction(BaseModel):
+    ticker: str
+    name: str
+    market: MarketType
+    currency: CurrencyCode
+    current_qty: float
+    price_native: float
+    price_base: float
+    current_value_base: float
+    current_weight_pct: float
+    target_weight_pct: float
+    drift_pct: float
+    target_value_base: float
+    delta_shares: int
+    action: Literal["BUY", "SELL", "HOLD"]
+    trade_amount_native: float
+    trade_amount_base: float
+    post_value_base: float
+    post_weight_pct: float
+
+
+class RebalanceResponse(BaseModel):
+    base_currency: CurrencyCode
+    fx_usdkrw: float
+    current_holdings_value: float
+    additional_cash: float
+    total_portfolio_budget: float
+    estimated_cash_remaining: float
+    buy_only: bool
+    actions: list[RebalanceAction]
+    unmapped_holdings: list[RebalanceAction] = []
+
+
+class InterviewMessage(BaseModel):
+    role: Literal["user", "assistant"]
+    content: str
+
+
+class AIDesignRequest(BaseModel):
+    profile: InvestorProfile
+    messages: list[InterviewMessage] = Field(default_factory=list)
+    holdings: list[HoldingItem] = Field(default_factory=list)
+    provider: AIProviderType = "auto"
+    gemini_model: str = "gemini-3-flash"
+    claude_model: str = "sonnet"
+
+
+class PortfolioProposal(BaseModel):
+    title: str
+    style_tag: str
+    summary: str
+    rebalance_freq: RebalanceFreq = "QUARTERLY"
+    benchmark: str = "SPY"
+    allocations: list[AllocationItem]
+    key_risks: list[str] = Field(default_factory=list)
+    metrics: BacktestMetrics | None = None
+
+
+class AIDesignResponse(BaseModel):
+    provider_used: str
+    advisor_commentary: str
+    follow_up_questions: list[str] = Field(default_factory=list)
+    proposals: list[PortfolioProposal]
+
+
+class SimulationRequest(BaseModel):
+    allocations: list[AllocationItem]
+    horizon_years: int = Field(10, ge=1, le=40)
+    lookback_years: int = Field(5, ge=1, le=15)
+    initial_capital: float = Field(20_000_000, ge=0)
+    monthly_contribution: float = Field(1_000_000, ge=0)
+    annual_contribution_growth_pct: float = Field(0.0, ge=0.0, le=30.0)
+    inflation_pct: float = Field(2.5, ge=0.0, le=20.0)
+    goal_amount: float = Field(300_000_000, ge=0)
+    base_currency: CurrencyCode = "KRW"
+    num_paths: int = Field(1000, ge=100, le=3000)
+
+
+class SimulationYearPoint(BaseModel):
+    year: int
+    invested: float
+    p10: float
+    p25: float
+    p50: float
+    p75: float
+    p90: float
+    real_p50: float
+    est_monthly_dividend_p50: float
+
+
+class SimulationSummary(BaseModel):
+    horizon_years: int
+    num_paths: int
+    expected_annual_return_pct: float
+    expected_volatility_pct: float
+    est_dividend_yield_pct: float
+    total_invested: float
+    final_p10: float
+    final_p50: float
+    final_p90: float
+    real_final_p50: float
+    est_monthly_dividend_p50: float
+    est_safe_withdrawal_monthly_p50: float
+    goal_amount: float
+    goal_achievement_prob_pct: float
+    expected_goal_year: int | None = None
+
+
+class SimulationResponse(BaseModel):
+    base_currency: CurrencyCode
+    fx_rate_used: float
+    summary: SimulationSummary
+    yearly_projections: list[SimulationYearPoint]
+    warnings: list[str] = []
+
+
+class DiscoverRequest(BaseModel):
+    query: str = ""
+    market_filter: Literal["ALL", "KR", "US", "MIXED"] = "ALL"
+    account_filter: Literal["ALL", "GENERAL", "PENSION", "ISA", "IRP"] = "ALL"
+    risk_filter: Literal["ALL", "CONSERVATIVE", "MODERATE", "AGGRESSIVE"] = "ALL"
+    goal_filter: Literal["ALL", "GROWTH", "BALANCED", "RETIREMENT", "DIVIDEND"] = "ALL"
+    source_filter: Literal["ALL", "CATALOG", "SAVED"] = "ALL"
+    sort_by: Literal["MATCH", "DIVIDEND", "LOW_RISK", "EQUITY_HIGH"] = "MATCH"
+    profile: InvestorProfile = Field(default_factory=InvestorProfile)
+    holdings: list[HoldingItem] = Field(default_factory=list)
+
+
+class DiscoverPortfolioItem(BaseModel):
+    key: str
+    source: Literal["CATALOG", "SAVED"] = "CATALOG"
+    saved_id: int | None = None
+    name: str
+    guru_or_theme: str = ""
+    description: str = ""
+    tags: list[str] = Field(default_factory=list)
+    goal: Literal["GROWTH", "BALANCED", "RETIREMENT", "DIVIDEND"] = "BALANCED"
+    risk_level: Literal["CONSERVATIVE", "MODERATE", "AGGRESSIVE"] = "MODERATE"
+    market_focus: Literal["KR", "US", "MIXED"] = "US"
+    compatible_accounts: list[AccountType] = Field(default_factory=lambda: ["GENERAL"])
+    equity_weight_pct: float = 0.0
+    safe_weight_pct: float = 0.0
+    est_dividend_yield_pct: float = 0.0
+    expected_mdd_hint_pct: float = 20.0
+    base_currency: CurrencyCode = "KRW"
+    benchmark: str = "SPY"
+    rebalance_freq: RebalanceFreq = "QUARTERLY"
+    allocations: list[AllocationItem]
+    match_score: int = 0
+    match_reasons: list[str] = Field(default_factory=list)
+
+
+class DiscoverResponse(BaseModel):
+    total_count: int
+    top_recommendations: list[DiscoverPortfolioItem]
+    results: list[DiscoverPortfolioItem]

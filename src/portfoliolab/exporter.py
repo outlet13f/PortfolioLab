@@ -1,0 +1,150 @@
+from __future__ import annotations
+
+import csv
+import io
+from datetime import datetime
+
+from portfoliolab.models import BacktestResponse, PortfolioRecord, RebalanceResponse, SimulationResponse
+
+
+def render_portfolio_markdown(
+    portfolio: PortfolioRecord,
+    backtest: BacktestResponse | None = None,
+    rebalance: RebalanceResponse | None = None,
+    simulation: SimulationResponse | None = None,
+) -> str:
+    now_str = datetime.now().strftime("%Y-%m-%d %H:%M")
+    cur_sym = "₩" if portfolio.base_currency == "KRW" else "$"
+    lines: list[str] = [
+        f"# {portfolio.name} — 투자 포트폴리오 계획서",
+        "",
+        f"- **생성 일시**: {now_str}",
+        f"- **기준 통화**: {portfolio.base_currency} | **벤치마크**: `{portfolio.benchmark}` | **리밸런싱 주기**: `{portfolio.rebalance_freq}`",
+    ]
+    if portfolio.description:
+        lines.extend(["", f"> {portfolio.description}"])
+
+    lines.extend(
+        [
+            "",
+            "## 1. 목표 자산배분 비중",
+            "",
+            "| 티커 | 종목명 | 시장 | 자산군 | 목표 비중(%) | 편입 근거 |",
+            "| :--- | :--- | :---: | :---: | ---: | :--- |",
+        ]
+    )
+    for a in portfolio.allocations:
+        lines.append(
+            f"| `{a.ticker}` | {a.name} | {a.market} | {a.asset_class} | **{a.weight:.2f}%** | {a.rationale or '-'} |"
+        )
+
+    if backtest:
+        m = backtest.portfolio_metrics
+        bm = backtest.benchmark_metrics
+        lines.extend(
+            [
+                "",
+                f"## 2. 정량 백테스트 성과 ({m.start_date} ~ {m.end_date})",
+                "",
+                f"- **적용 환율(USD/KRW)**: {backtest.fx_rate_used:,.2f}",
+                "",
+                "| 지표 | 내 포트폴리오 | 벤치마크 (" + (backtest.benchmark_ticker or "-") + ") |",
+                "| :--- | ---: | ---: |",
+                f"| 연평균 복리수익률 (CAGR) | **{m.cagr_pct:+.2f}%** | {(f'{bm.cagr_pct:+.2f}%' if bm else '-')} |",
+                f"| 누적 시간가중수익률 (TWR) | {m.total_return_pct:+.2f}% | {(f'{bm.total_return_pct:+.2f}%' if bm else '-')} |",
+                f"| 최대 낙폭 (MDD) | **-{m.max_drawdown_pct:.2f}%** | {(f'-{bm.max_drawdown_pct:.2f}%' if bm else '-')} |",
+                f"| 연환산 변동성 | {m.volatility_pct:.2f}% | {(f'{bm.volatility_pct:.2f}%' if bm else '-')} |",
+                f"| 샤프 지수 (Sharpe) | **{m.sharpe_ratio:.2f}** | {(f'{bm.sharpe_ratio:.2f}' if bm else '-')} |",
+                f"| 소르티노 지수 (Sortino) | {m.sortino_ratio:.2f} | {(f'{bm.sortino_ratio:.2f}' if bm else '-')} |",
+                f"| 예상 배당수익률 (세전) | {m.est_dividend_yield_pct:.2f}% | {(f'{bm.est_dividend_yield_pct:.2f}%' if bm else '-')} |",
+                f"| 총 투입 원금 | {cur_sym}{m.total_invested:,.0f} | {(f'{cur_sym}{bm.total_invested:,.0f}' if bm else '-')} |",
+                f"| 최종 평가 금액 | **{cur_sym}{m.final_value:,.0f}** | {(f'{cur_sym}{bm.final_value:,.0f}' if bm else '-')} |",
+            ]
+        )
+
+    if rebalance:
+        mode_txt = "무매도 추가납입 리밸런싱" if rebalance.buy_only else "표준 매수·매도 리밸런싱"
+        lines.extend(
+            [
+                "",
+                f"## 3. 리밸런싱 실행 주문표 ({mode_txt})",
+                "",
+                f"- **총 포트폴리오 예산**: {cur_sym}{rebalance.total_portfolio_budget:,.0f} "
+                f"(보유 평가액 {cur_sym}{rebalance.current_holdings_value:,.0f} + 추가 현금 {cur_sym}{rebalance.additional_cash:,.0f})",
+                f"- **리밸런싱 후 예상 잔여 현금**: {cur_sym}{rebalance.estimated_cash_remaining:,.0f} (환율 {rebalance.fx_usdkrw:,.2f}원/USD)",
+                "",
+                "| 티커 | 종목명 | 현재 수량 | 현재 비중 | 목표 비중 | 주문 구분 | 주문 수량 | 예상 체결금액(" + rebalance.base_currency + ") | 실행 후 비중 |",
+                "| :--- | :--- | ---: | ---: | ---: | :---: | ---: | ---: | ---: |",
+            ]
+        )
+        for act in rebalance.actions + rebalance.unmapped_holdings:
+            lines.append(
+                f"| `{act.ticker}` | {act.name} | {act.current_qty:g} | {act.current_weight_pct:.2f}% | "
+                f"{act.target_weight_pct:.2f}% | **{act.action}** | **{act.delta_shares:+d}주** | "
+                f"{cur_sym}{act.trade_amount_base:,.0f} | {act.post_weight_pct:.2f}% |"
+            )
+
+    if simulation:
+        s = simulation.summary
+        goal_yr = f"{s.expected_goal_year}년차 도달 예상" if s.expected_goal_year is not None else "기간 내 중앙값 미도달"
+        lines.extend(
+            [
+                "",
+                f"## 4. 미래 자산 예상 시뮬레이션 (몬테카를로 {s.num_paths:,}회 · 향후 {s.horizon_years}년)",
+                "",
+                f"- **추정 연복리 수익률 / 변동성**: {s.expected_annual_return_pct:+.2f}% / {s.expected_volatility_pct:.2f}%",
+                f"- **총 투입 원금**: {cur_sym}{s.total_invested:,.0f}",
+                f"- **최종 예상 자산 (하위 10% ~ 중앙값 50% ~ 상위 10%)**: "
+                f"{cur_sym}{s.final_p10:,.0f} ~ **{cur_sym}{s.final_p50:,.0f}** ~ {cur_sym}{s.final_p90:,.0f}",
+                f"- **물가상승 반영 실질 자산 (중앙값)**: {cur_sym}{s.real_final_p50:,.0f}",
+                f"- **예상 월 평균 배당금 (세전)**: **{cur_sym}{s.est_monthly_dividend_p50:,.0f}/월** "
+                f"(4% 은퇴 인출 기준 {cur_sym}{s.est_safe_withdrawal_monthly_p50:,.0f}/월)",
+                f"- **목표 자산({cur_sym}{s.goal_amount:,.0f}) 달성 확률**: **{s.goal_achievement_prob_pct:.1f}%** ({goal_yr})",
+            ]
+        )
+
+    lines.append("")
+    return "\n".join(lines)
+
+
+def render_rebalance_csv(rebalance: RebalanceResponse) -> str:
+    buf = io.StringIO()
+    writer = csv.writer(buf)
+    writer.writerow(
+        [
+            "ticker",
+            "name",
+            "market",
+            "currency",
+            "current_qty",
+            "price_native",
+            "current_weight_pct",
+            "target_weight_pct",
+            "drift_pct",
+            "action",
+            "delta_shares",
+            "trade_amount_native",
+            f"trade_amount_{rebalance.base_currency.lower()}",
+            "post_weight_pct",
+        ]
+    )
+    for act in rebalance.actions + rebalance.unmapped_holdings:
+        writer.writerow(
+            [
+                act.ticker,
+                act.name,
+                act.market,
+                act.currency,
+                act.current_qty,
+                act.price_native,
+                act.current_weight_pct,
+                act.target_weight_pct,
+                act.drift_pct,
+                act.action,
+                act.delta_shares,
+                act.trade_amount_native,
+                act.trade_amount_base,
+                act.post_weight_pct,
+            ]
+        )
+    return "\ufeff" + buf.getvalue()

@@ -1,0 +1,191 @@
+import type {
+  AIDesignResponse,
+  AIProviderType,
+  AllocationItem,
+  BacktestResponse,
+  CurrencyCode,
+  DiscoverResponse,
+  HealthStatus,
+  HoldingItem,
+  InstrumentInfo,
+  InterviewMessage,
+  InvestorProfile,
+  PortfolioRecord,
+  RebalanceFreq,
+  RebalanceResponse,
+  SimulationResponse,
+} from './types';
+
+async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
+  const res = await fetch(url, {
+    headers: { 'Content-Type': 'application/json', ...(init?.headers || {}) },
+    ...init,
+  });
+  if (!res.ok) {
+    let detail = `요청 실패 (${res.status})`;
+    try {
+      const body = await res.json();
+      if (body?.detail) detail = String(body.detail);
+    } catch {
+      // ignore
+    }
+    throw new Error(detail);
+  }
+  return res.json() as Promise<T>;
+}
+
+export const api = {
+  getHealth: () => requestJson<HealthStatus>('/api/health'),
+
+  searchInstruments: (q: string) =>
+    requestJson<InstrumentInfo[]>(`/api/instruments/search?q=${encodeURIComponent(q)}&limit=12`),
+
+  getPresets: () => requestJson<PortfolioRecord[]>('/api/presets'),
+
+  discoverPortfolios: (payload: {
+    query: string;
+    market_filter: 'ALL' | 'KR' | 'US' | 'MIXED';
+    account_filter: 'ALL' | 'GENERAL' | 'PENSION' | 'ISA' | 'IRP';
+    risk_filter: 'ALL' | 'CONSERVATIVE' | 'MODERATE' | 'AGGRESSIVE';
+    goal_filter: 'ALL' | 'GROWTH' | 'BALANCED' | 'RETIREMENT' | 'DIVIDEND';
+    source_filter: 'ALL' | 'CATALOG' | 'SAVED';
+    sort_by: 'MATCH' | 'DIVIDEND' | 'LOW_RISK' | 'EQUITY_HIGH';
+    profile: InvestorProfile;
+    holdings: HoldingItem[];
+  }) =>
+    requestJson<DiscoverResponse>('/api/portfolios/discover', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  listPortfolios: () => requestJson<PortfolioRecord[]>('/api/portfolios'),
+
+  savePortfolio: (record: PortfolioRecord) =>
+    requestJson<PortfolioRecord>('/api/portfolios', {
+      method: 'POST',
+      body: JSON.stringify(record),
+    }),
+
+  deletePortfolio: (id: number) =>
+    requestJson<{ deleted: boolean }>(`/api/portfolios/${id}`, { method: 'DELETE' }),
+
+  getHoldings: () => requestJson<HoldingItem[]>('/api/holdings'),
+
+  saveHoldings: (items: HoldingItem[]) =>
+    requestJson<HoldingItem[]>('/api/holdings', {
+      method: 'PUT',
+      body: JSON.stringify(items),
+    }),
+
+  uploadHoldingsCsv: async (file: File): Promise<HoldingItem[]> => {
+    const fd = new FormData();
+    fd.append('file', file);
+    const res = await fetch('/api/holdings/upload-csv?save=true', {
+      method: 'POST',
+      body: fd,
+    });
+    if (!res.ok) {
+      const body = await res.json().catch(() => ({}));
+      throw new Error(body?.detail || 'CSV 업로드에 실패했습니다.');
+    }
+    return res.json();
+  },
+
+  runBacktest: (payload: {
+    allocations: AllocationItem[];
+    lookback_years: number;
+    initial_capital: number;
+    monthly_contribution: number;
+    base_currency: CurrencyCode;
+    rebalance_freq: RebalanceFreq;
+    benchmark: string;
+  }) =>
+    requestJson<BacktestResponse>('/api/backtest', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  optimizeWeights: (payload: {
+    allocations: AllocationItem[];
+    method: 'EQUAL' | 'INVERSE_VOL' | 'MAX_SHARPE' | 'MIN_VOL';
+    lookback_years: number;
+    base_currency: CurrencyCode;
+    locked_tickers: Record<string, number>;
+  }) =>
+    requestJson<AllocationItem[]>('/api/optimize', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  calculateRebalance: (payload: {
+    allocations: AllocationItem[];
+    holdings: HoldingItem[];
+    additional_cash: number;
+    base_currency: CurrencyCode;
+    buy_only: boolean;
+  }) =>
+    requestJson<RebalanceResponse>('/api/rebalance', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  runSimulation: (payload: {
+    allocations: AllocationItem[];
+    horizon_years: number;
+    lookback_years: number;
+    initial_capital: number;
+    monthly_contribution: number;
+    annual_contribution_growth_pct: number;
+    inflation_pct: number;
+    goal_amount: number;
+    base_currency: CurrencyCode;
+  }) =>
+    requestJson<SimulationResponse>('/api/simulate', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  designWithAI: (payload: {
+    profile: InvestorProfile;
+    messages: InterviewMessage[];
+    holdings: HoldingItem[];
+    provider: AIProviderType;
+    gemini_model: string;
+    claude_model: string;
+  }) =>
+    requestJson<AIDesignResponse>('/api/ai/design', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  exportMarkdown: async (payload: {
+    portfolio: PortfolioRecord;
+    backtest?: BacktestResponse | null;
+    rebalance?: RebalanceResponse | null;
+    simulation?: SimulationResponse | null;
+  }): Promise<string> => {
+    const res = await fetch('/api/export/markdown', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    if (!res.ok) throw new Error('리포트 생성에 실패했습니다.');
+    return res.text();
+  },
+
+  downloadRebalanceCsv: async (rebalance: RebalanceResponse): Promise<void> => {
+    const res = await fetch('/api/export/rebalance-csv', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(rebalance),
+    });
+    if (!res.ok) throw new Error('CSV 내보내기에 실패했습니다.');
+    const blob = await res.blob();
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = 'portfoliolab_rebalance_orders.csv';
+    a.click();
+    URL.revokeObjectURL(url);
+  },
+};
