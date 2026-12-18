@@ -1,3 +1,14 @@
+---
+title: PortfolioLab
+emoji: 📊
+colorFrom: blue
+colorTo: green
+sdk: docker
+app_port: 7860
+pinned: false
+short_description: KR/US ETF portfolio backtest, simulation & rebalancing
+---
+
 # PortfolioLab
 
 **나만의 한·미 주식·ETF 자산배분 포트폴리오 검색·추천 · AI 설계 · 정량 백테스트 · 미래 시뮬레이션 · 실전 리밸런싱 대시보드**
@@ -37,6 +48,24 @@ uv run portfoliolab --open
 # (선택) 프론트엔드 코드 수정 시 재빌드
 cd frontend && npm install && npm run build && cd ..
 ```
+
+## Hugging Face Spaces 무료 배포
+
+이 저장소는 Docker Space로 바로 배포할 수 있습니다 (`Dockerfile`, 포트 `7860`).
+
+1. [huggingface.co/new-space](https://huggingface.co/new-space)에서 **SDK: Docker → Blank**, 하드웨어 **CPU basic (Free)** 으로 `PortfolioLab` Space를 만듭니다.
+2. [Access Tokens](https://huggingface.co/settings/tokens)에서 **Write** 권한 토큰을 발급합니다.
+3. GitHub 저장소에 토큰과 Space 이름을 등록합니다.
+   ```bash
+   gh secret set HF_TOKEN            # 발급한 토큰 붙여넣기
+   gh variable set HF_SPACE --body "<HF사용자명>/PortfolioLab"
+   gh workflow run "Sync to Hugging Face Space"
+   ```
+4. 이후 `main` 브랜치에 push할 때마다 Space에 자동 배포됩니다.
+
+**선택 설정 (Space → Settings)**
+- `GEMINI_API_KEY` Secret: 클라우드에서 AI 설계를 Gemini API로 실행합니다. 없으면 내장 정량 규칙 엔진이 자동으로 동작합니다.
+- Persistent Storage: 켜면 `/data/portfoliolab.db`에 저장 목록과 시세 캐시가 유지됩니다. 끄면 재시작할 때 초기화됩니다.
 
 ## 테스트 및 코드 검사
 

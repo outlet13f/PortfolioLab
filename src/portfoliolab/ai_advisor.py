@@ -8,6 +8,8 @@ import shutil
 import subprocess
 from pathlib import Path
 
+import httpx
+
 from portfoliolab.catalog import CURATED_INSTRUMENTS, enrich_allocation
 from portfoliolab.models import (
     AIDesignRequest,
@@ -94,13 +96,19 @@ CLAUDE_MODEL_OPTIONS: list[dict[str, str]] = [
 ]
 
 
+def _gemini_api_key() -> str:
+    return os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY") or ""
+
+
 def get_cli_availability() -> dict[str, dict]:
     gem_cmd = resolve_gemini_command()
     cld_cmd = resolve_claude_command()
+    has_api_key = bool(_gemini_api_key())
     return {
         "gemini": {
-            "available": gem_cmd is not None,
-            "command": " ".join(gem_cmd) if gem_cmd else "",
+            "available": gem_cmd is not None or has_api_key,
+            "command": " ".join(gem_cmd) if gem_cmd else ("Gemini API (GEMINI_API_KEY)" if has_api_key else ""),
+            "api_key": has_api_key,
             "models": GEMINI_MODEL_OPTIONS,
             "default_model": "gemini-3-flash",
         },
@@ -172,6 +180,11 @@ class AIAdvisorService:
                 if out:
                     raw_payload = out
                     used_label = f"Gemini CLI ({req.gemini_model or 'default'})"
+                    break
+                out = self._invoke_gemini_api(prompt, req.gemini_model)
+                if out:
+                    raw_payload = out
+                    used_label = f"Gemini API ({req.gemini_model or 'gemini-2.5-flash'})"
                     break
             elif prov == "claude":
                 out = self._invoke_claude(prompt, req.claude_model)
@@ -310,6 +323,32 @@ class AIAdvisorService:
     }}
   ]
 }}"""
+
+    @staticmethod
+    def _invoke_gemini_api(prompt: str, model: str = "gemini-3-flash") -> dict | None:
+        """Cloud fallback (e.g. Hugging Face Spaces) using a Google AI Studio API key."""
+        api_key = _gemini_api_key()
+        if not api_key:
+            return None
+        for model_name in [m for m in dict.fromkeys([model, "gemini-2.5-flash"]) if m]:
+            try:
+                resp = httpx.post(
+                    f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent",
+                    headers={"x-goog-api-key": api_key, "Content-Type": "application/json"},
+                    json={
+                        "contents": [{"role": "user", "parts": [{"text": prompt}]}],
+                        "generationConfig": {"responseMimeType": "application/json", "temperature": 0.4},
+                    },
+                    timeout=60.0,
+                )
+                if resp.status_code != 200:
+                    logger.warning("Gemini API %s returned %s: %s", model_name, resp.status_code, resp.text[:250])
+                    continue
+                parts = resp.json()["candidates"][0]["content"]["parts"]
+                return _extract_json_object("".join(p.get("text", "") for p in parts))
+            except Exception as exc:
+                logger.warning("Gemini API call failed (%s): %s", model_name, exc)
+        return None
 
     @staticmethod
     def _invoke_gemini(prompt: str, model: str = "gemini-3-flash") -> dict | None:

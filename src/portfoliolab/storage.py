@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 from datetime import UTC, datetime
 from pathlib import Path
@@ -8,7 +9,9 @@ from pathlib import Path
 from portfoliolab.catalog import enrich_allocation, infer_instrument
 from portfoliolab.models import AllocationItem, HoldingItem, InvestorProfile, PortfolioRecord
 
-DEFAULT_DB_PATH = Path(__file__).resolve().parents[2] / "data" / "portfoliolab.db"
+DEFAULT_DB_PATH = Path(
+    os.environ.get("PORTFOLIOLAB_DB_PATH") or (Path(__file__).resolve().parents[2] / "data" / "portfoliolab.db")
+)
 
 
 class Storage:
