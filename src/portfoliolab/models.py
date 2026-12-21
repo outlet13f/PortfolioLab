@@ -10,6 +10,7 @@ CurrencyCode = Literal["USD", "KRW"]
 AccountType = Literal["GENERAL", "PENSION", "ISA", "IRP"]
 RebalanceFreq = Literal["NONE", "MONTHLY", "QUARTERLY", "YEARLY", "BAND_5"]
 AIProviderType = Literal["auto", "gemini", "claude", "rule"]
+AIExecutionTarget = Literal["auto", "server", "client_bridge"]
 
 
 class InstrumentInfo(BaseModel):
@@ -180,6 +181,53 @@ class AIDesignRequest(BaseModel):
     provider: AIProviderType = "auto"
     gemini_model: str = "gemini-3-flash"
     claude_model: str = "sonnet"
+    execution_target: AIExecutionTarget = "auto"
+    bridge_code: str = ""
+
+
+class AIPromptResponse(BaseModel):
+    prompt: str
+    bash_gemini_cmd: str
+    bash_claude_cmd: str
+    ps_gemini_cmd: str
+    ps_claude_cmd: str
+
+
+class AIParseRequest(BaseModel):
+    profile: InvestorProfile
+    raw_output: str
+    provider_used: str = "내 PC CLI (직접 붙여넣기)"
+
+
+class BridgeRegisterRequest(BaseModel):
+    platform: str = "Local PC"
+    hostname: str = ""
+    ai_providers: dict[str, dict] = Field(default_factory=dict)
+    preferred_code: str = ""
+
+
+class BridgeRegisterResponse(BaseModel):
+    pairing_code: str
+    bridge_secret: str
+
+
+class BridgeStatusResponse(BaseModel):
+    found: bool
+    online: bool
+    code: str
+    platform: str = ""
+    hostname: str = ""
+    ai_providers: dict[str, dict] = Field(default_factory=dict)
+    last_seen_sec: float | None = None
+
+
+class BridgeResultRequest(BaseModel):
+    code: str
+    job_id: str
+    ok: bool
+    provider_used: str = ""
+    raw_output: str = ""
+    error: str = ""
 
 
 class PortfolioProposal(BaseModel):

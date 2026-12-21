@@ -1,8 +1,11 @@
 import type {
   AIDesignResponse,
+  AIExecutionTarget,
+  AIPromptResponse,
   AIProviderType,
   AllocationItem,
   BacktestResponse,
+  BridgeStatusResponse,
   CurrencyCode,
   DiscoverResponse,
   HealthStatus,
@@ -10,6 +13,7 @@ import type {
   InstrumentInfo,
   InterviewMessage,
   InvestorProfile,
+  LocalhostBridgeHealth,
   PortfolioRecord,
   PresetEvidenceResponse,
   RebalanceFreq,
@@ -155,11 +159,92 @@ export const api = {
     provider: AIProviderType;
     gemini_model: string;
     claude_model: string;
+    execution_target?: AIExecutionTarget;
+    bridge_code?: string;
   }) =>
     requestJson<AIDesignResponse>('/api/ai/design', {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
+
+  buildAIPrompt: (payload: {
+    profile: InvestorProfile;
+    messages: InterviewMessage[];
+    holdings: HoldingItem[];
+    provider: AIProviderType;
+    gemini_model: string;
+    claude_model: string;
+  }) =>
+    requestJson<AIPromptResponse>('/api/ai/prompt', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  parseAIRawOutput: (payload: {
+    profile: InvestorProfile;
+    raw_output: string;
+    provider_used?: string;
+  }) =>
+    requestJson<AIDesignResponse>('/api/ai/parse', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  getBridgeStatus: (code: string) =>
+    requestJson<BridgeStatusResponse>(`/api/cli-bridge/status/${encodeURIComponent(code.trim())}`),
+
+  probeLocalhostBridge: async (baseUrl = 'http://127.0.0.1:8766'): Promise<LocalhostBridgeHealth | null> => {
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => controller.abort(), 1400);
+    try {
+      const res = await fetch(`${baseUrl.replace(/\/$/, '')}/health`, {
+        method: 'GET',
+        signal: controller.signal,
+      });
+      if (!res.ok) return null;
+      const data = (await res.json()) as LocalhostBridgeHealth;
+      return data?.status === 'ok' ? data : null;
+    } catch {
+      return null;
+    } finally {
+      window.clearTimeout(timer);
+    }
+  },
+
+  invokeLocalhostBridge: async (
+    payload: {
+      provider: AIProviderType;
+      prompt: string;
+      gemini_model: string;
+      claude_model: string;
+    },
+    baseUrl = 'http://127.0.0.1:8766',
+  ): Promise<{ ok: boolean; provider_used: string; raw_output: string; error?: string }> => {
+    let res: Response;
+    try {
+      res = await fetch(`${baseUrl.replace(/\/$/, '')}/invoke`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+    } catch {
+      throw new Error('내 PC 로컬 브리지(127.0.0.1)와 통신할 수 없습니다. 터미널에서 브리지가 실행 중인지 확인해 주세요.');
+    }
+    const body = (await res.json().catch(() => ({}))) as {
+      ok?: boolean;
+      provider_used?: string;
+      raw_output?: string;
+      error?: string;
+    };
+    if (!res.ok || !body.ok || !body.raw_output) {
+      throw new Error(body.error || `내 PC CLI 실행에 실패했습니다 (${res.status}).`);
+    }
+    return {
+      ok: true,
+      provider_used: body.provider_used || '내 PC CLI',
+      raw_output: body.raw_output,
+    };
+  },
 
   exportMarkdown: async (payload: {
     portfolio: PortfolioRecord;

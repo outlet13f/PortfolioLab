@@ -1,14 +1,18 @@
 from __future__ import annotations
 
+import asyncio
+import json
+import re
 from pathlib import Path
 
-from fastapi import FastAPI, File, HTTPException, Query, UploadFile
+from fastapi import FastAPI, File, Header, HTTPException, Query, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, PlainTextResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from portfoliolab.ai_advisor import AIAdvisorService, get_cli_availability
+from portfoliolab.bridge_hub import CLIBridgeHub
 from portfoliolab.catalog import get_presets
 from portfoliolab.discovery import PortfolioDiscoveryService
 from portfoliolab.evidence import PresetEvidenceService
@@ -17,9 +21,15 @@ from portfoliolab.market import MarketDataService
 from portfoliolab.models import (
     AIDesignRequest,
     AIDesignResponse,
+    AIParseRequest,
+    AIPromptResponse,
     AllocationItem,
     BacktestRequest,
     BacktestResponse,
+    BridgeRegisterRequest,
+    BridgeRegisterResponse,
+    BridgeResultRequest,
+    BridgeStatusResponse,
     DiscoverRequest,
     DiscoverResponse,
     HoldingItem,
@@ -38,6 +48,16 @@ from portfoliolab.report_html import render_portfolio_html
 from portfoliolab.storage import Storage
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
+BRIDGE_SCRIPT_PATH = Path(__file__).resolve().parent / "client_bridge.py"
+_SAFE_HOST_RE = re.compile(r"^[A-Za-z0-9._:\-\[\]]+$")
+
+
+def _resolve_public_server_url(request: Request) -> str:
+    proto = (request.headers.get("x-forwarded-proto") or request.url.scheme or "http").split(",")[0].strip().lower()
+    host = (request.headers.get("x-forwarded-host") or request.headers.get("host") or request.url.netloc).split(",")[0].strip()
+    if proto in ("http", "https") and host and _SAFE_HOST_RE.match(host):
+        return f"{proto}://{host}".rstrip("/")
+    return str(request.base_url).rstrip("/")
 
 
 class ExportMarkdownRequest(BaseModel):
@@ -53,6 +73,7 @@ def create_app(db_path: Path | str | None = None) -> FastAPI:
     quant = QuantEngine(market=market)
     rebalancer = RebalanceCalculator(market=market)
     advisor = AIAdvisorService(quant=quant)
+    bridge_hub = CLIBridgeHub()
     evidence = PresetEvidenceService(market=market)
     discovery = PortfolioDiscoveryService(storage=storage, mdd_lookup=evidence.matching_mdd)
 
@@ -73,6 +94,7 @@ def create_app(db_path: Path | str | None = None) -> FastAPI:
     app.state.quant = quant
     app.state.rebalancer = rebalancer
     app.state.advisor = advisor
+    app.state.bridge_hub = bridge_hub
     app.state.evidence = evidence
 
     @app.get("/api/health")
@@ -180,9 +202,115 @@ def create_app(db_path: Path | str | None = None) -> FastAPI:
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+    @app.get("/bridge.py", response_class=PlainTextResponse)
+    def serve_client_bridge_script(request: Request, download: bool = False) -> PlainTextResponse:
+        public_url = _resolve_public_server_url(request)
+        script_src = BRIDGE_SCRIPT_PATH.read_text(encoding="utf-8").replace(
+            '"__PORTFOLIOLAB_SERVER_URL__"',
+            json.dumps(public_url),
+        )
+        disposition = "attachment" if download else "inline"
+        return PlainTextResponse(
+            content=script_src,
+            media_type="text/x-python; charset=utf-8",
+            headers={"Content-Disposition": f'{disposition}; filename="portfoliolab_bridge.py"'},
+        )
+
+    @app.post("/api/cli-bridge/register", response_model=BridgeRegisterResponse)
+    async def register_cli_bridge(req: BridgeRegisterRequest) -> BridgeRegisterResponse:
+        reg = bridge_hub.register(
+            platform=req.platform,
+            hostname=req.hostname,
+            ai_providers=req.ai_providers,
+            preferred_code=req.preferred_code,
+        )
+        return BridgeRegisterResponse(**reg)
+
+    @app.get("/api/cli-bridge/status/{code}", response_model=BridgeStatusResponse)
+    async def get_cli_bridge_status(code: str) -> BridgeStatusResponse:
+        return BridgeStatusResponse(**bridge_hub.get_status(code))
+
+    @app.get("/api/cli-bridge/poll")
+    async def poll_cli_bridge(
+        code: str = Query(...),
+        timeout: float = Query(25.0, ge=0.05, le=30.0),
+        x_bridge_secret: str = Header("", alias="X-Bridge-Secret"),
+    ) -> dict:
+        try:
+            job = await bridge_hub.poll_job(code=code, secret=x_bridge_secret, timeout=timeout)
+        except PermissionError as exc:
+            raise HTTPException(status_code=401, detail=str(exc)) from exc
+        return {"job": job}
+
+    @app.post("/api/cli-bridge/result")
+    async def submit_cli_bridge_result(
+        req: BridgeResultRequest,
+        x_bridge_secret: str = Header("", alias="X-Bridge-Secret"),
+    ) -> dict[str, bool]:
+        try:
+            accepted = bridge_hub.submit_result(
+                code=req.code,
+                secret=x_bridge_secret,
+                job_id=req.job_id,
+                result=req.model_dump(),
+            )
+        except PermissionError as exc:
+            raise HTTPException(status_code=401, detail=str(exc)) from exc
+        return {"accepted": accepted}
+
+    @app.post("/api/ai/prompt", response_model=AIPromptResponse)
+    def ai_build_prompt(req: AIDesignRequest) -> AIPromptResponse:
+        return advisor.build_prompt_and_commands(req)
+
+    @app.post("/api/ai/parse", response_model=AIDesignResponse)
+    def ai_parse_raw(req: AIParseRequest) -> AIDesignResponse:
+        try:
+            return advisor.parse_raw_cli_response(
+                raw_text=req.raw_output,
+                used_label=req.provider_used,
+                profile=req.profile,
+            )
+        except (ValueError, json.JSONDecodeError) as exc:
+            raise HTTPException(
+                status_code=400,
+                detail=f"CLI 출력에서 유효한 포트폴리오 JSON을 해석하지 못했습니다: {exc}",
+            ) from exc
+
     @app.post("/api/ai/design", response_model=AIDesignResponse)
-    def ai_design(req: AIDesignRequest) -> AIDesignResponse:
-        return advisor.design_portfolio(req)
+    async def ai_design(req: AIDesignRequest) -> AIDesignResponse:
+        use_paired_bridge = (
+            req.provider != "rule"
+            and req.execution_target != "server"
+            and (bool(req.bridge_code.strip()) or req.execution_target == "client_bridge")
+        )
+        if use_paired_bridge:
+            if not req.bridge_code.strip():
+                raise HTTPException(
+                    status_code=400,
+                    detail="내 PC CLI 브리지 페어링 코드가 없습니다. 먼저 내 PC CLI를 연결해 주세요.",
+                )
+            prompt = advisor._build_prompt(req)
+            try:
+                job_res = await bridge_hub.dispatch_job(
+                    code=req.bridge_code,
+                    provider=req.provider,
+                    prompt=prompt,
+                    gemini_model=req.gemini_model,
+                    claude_model=req.claude_model,
+                )
+                if not job_res.get("ok"):
+                    raise RuntimeError(str(job_res.get("error") or "내 PC CLI 실행에 실패했습니다."))
+                return await asyncio.to_thread(
+                    advisor.parse_raw_cli_response,
+                    str(job_res.get("raw_output", "")),
+                    str(job_res.get("provider_used") or "내 PC CLI"),
+                    req.profile,
+                )
+            except Exception as exc:
+                if req.execution_target == "client_bridge":
+                    raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+        return await asyncio.to_thread(advisor.design_portfolio, req)
 
     @app.post("/api/export/markdown", response_class=PlainTextResponse)
     def export_markdown(req: ExportMarkdownRequest) -> PlainTextResponse:

@@ -4,6 +4,7 @@ import json
 import logging
 import os
 import re
+import shlex
 import shutil
 import subprocess
 from pathlib import Path
@@ -14,6 +15,7 @@ from portfoliolab.catalog import CURATED_INSTRUMENTS, enrich_allocation
 from portfoliolab.models import (
     AIDesignRequest,
     AIDesignResponse,
+    AIPromptResponse,
     AllocationItem,
     BacktestRequest,
     InvestorProfile,
@@ -203,54 +205,112 @@ class AIAdvisorService:
             return resp
 
         try:
-            proposals: list[PortfolioProposal] = []
-            for p_raw in raw_payload.get("proposals", [])[:3]:
-                alloc_items = [
-                    AllocationItem(
-                        ticker=str(a.get("ticker", "")),
-                        name=str(a.get("name", "")),
-                        weight=float(a.get("weight", 0)),
-                        rationale=str(a.get("rationale", "")),
-                    )
-                    for a in p_raw.get("allocations", [])
-                    if a.get("ticker") and float(a.get("weight", 0)) > 0
-                ]
-                norm_allocs = _normalize_proposal_weights(alloc_items)
-                if not norm_allocs:
-                    continue
-                reb = str(p_raw.get("rebalance_freq", "QUARTERLY")).upper()
-                if reb not in ("NONE", "MONTHLY", "QUARTERLY", "YEARLY", "BAND_5"):
-                    reb = "QUARTERLY"
-                default_bench = "360750" if all(a.market == "KR" for a in norm_allocs) else "SPY"
-                proposals.append(
-                    PortfolioProposal(
-                        title=str(p_raw.get("title", "맞춤형 자산배분 포트폴리오")),
-                        style_tag=str(p_raw.get("style_tag", "균형형")),
-                        summary=str(p_raw.get("summary", "")),
-                        rebalance_freq=reb,  # type: ignore[arg-type]
-                        benchmark=str(p_raw.get("benchmark") or default_bench),
-                        allocations=norm_allocs,
-                        key_risks=[str(r) for r in p_raw.get("key_risks", [])][:4],
-                    )
-                )
-
-            if not proposals:
-                raise ValueError("유효한 포트폴리오 제안이 비어 있습니다.")
-
-            self._attach_backtest_metrics(proposals, req.profile)
-            return AIDesignResponse(
-                provider_used=used_label,
-                advisor_commentary=str(
-                    raw_payload.get("advisor_commentary", "투자 프로필에 맞춰 포트폴리오 초안을 설계했습니다.")
-                ),
-                follow_up_questions=[str(q) for q in raw_payload.get("follow_up_questions", [])][:3],
-                proposals=proposals,
-            )
+            return self.payload_to_response(raw_payload, used_label, req.profile)
         except Exception as exc:
             logger.warning("Failed to parse CLI response (%s), falling back to rule architect: %s", used_label, exc)
             resp = self._build_rule_based_response(req)
             self._attach_backtest_metrics(resp.proposals, req.profile)
             return resp
+
+    def payload_to_response(
+        self,
+        raw_payload: dict,
+        used_label: str,
+        profile: InvestorProfile,
+    ) -> AIDesignResponse:
+        proposals: list[PortfolioProposal] = []
+        for p_raw in raw_payload.get("proposals", [])[:3]:
+            alloc_items = [
+                AllocationItem(
+                    ticker=str(a.get("ticker", "")),
+                    name=str(a.get("name", "")),
+                    weight=float(a.get("weight", 0)),
+                    rationale=str(a.get("rationale", "")),
+                )
+                for a in p_raw.get("allocations", [])
+                if a.get("ticker") and float(a.get("weight", 0)) > 0
+            ]
+            norm_allocs = _normalize_proposal_weights(alloc_items)
+            if not norm_allocs:
+                continue
+            reb = str(p_raw.get("rebalance_freq", "QUARTERLY")).upper()
+            if reb not in ("NONE", "MONTHLY", "QUARTERLY", "YEARLY", "BAND_5"):
+                reb = "QUARTERLY"
+            default_bench = "360750" if all(a.market == "KR" for a in norm_allocs) else "SPY"
+            proposals.append(
+                PortfolioProposal(
+                    title=str(p_raw.get("title", "맞춤형 자산배분 포트폴리오")),
+                    style_tag=str(p_raw.get("style_tag", "균형형")),
+                    summary=str(p_raw.get("summary", "")),
+                    rebalance_freq=reb,  # type: ignore[arg-type]
+                    benchmark=str(p_raw.get("benchmark") or default_bench),
+                    allocations=norm_allocs,
+                    key_risks=[str(r) for r in p_raw.get("key_risks", [])][:4],
+                )
+            )
+
+        if not proposals:
+            raise ValueError("응답 JSON에서 유효한 포트폴리오 제안(proposals)을 찾을 수 없습니다.")
+
+        self._attach_backtest_metrics(proposals, profile)
+        return AIDesignResponse(
+            provider_used=used_label,
+            advisor_commentary=str(
+                raw_payload.get("advisor_commentary", "투자 프로필에 맞춰 포트폴리오 초안을 설계했습니다.")
+            ),
+            follow_up_questions=[str(q) for q in raw_payload.get("follow_up_questions", [])][:3],
+            proposals=proposals,
+        )
+
+    def parse_raw_cli_response(
+        self,
+        raw_text: str,
+        used_label: str,
+        profile: InvestorProfile,
+    ) -> AIDesignResponse:
+        if not raw_text or not raw_text.strip():
+            raise ValueError("CLI 출력 결과가 비어 있습니다.")
+        raw_payload = _extract_json_object(raw_text)
+        return self.payload_to_response(raw_payload, used_label, profile)
+
+    def build_prompt_and_commands(self, req: AIDesignRequest) -> AIPromptResponse:
+        prompt = self._build_prompt(req)
+        # Ensure heredoc / here-string delimiters cannot collide with user notes
+        safe_prompt_bash = prompt.replace("PORTFOLIOLAB_EOF", "PORTFOLIOLAB_END")
+        safe_prompt_ps = re.sub(r"(?m)^'@", " '@", prompt)
+
+        gem_flag_bash = f"-m {shlex.quote(req.gemini_model.strip())} " if req.gemini_model.strip() else ""
+        cld_flag_bash = f"--model {shlex.quote(req.claude_model.strip())} " if req.claude_model.strip() else ""
+
+        def _ps_quote(val: str) -> str:
+            return "'" + val.replace("'", "''") + "'"
+
+        gem_flag_ps = f"-m {_ps_quote(req.gemini_model.strip())} " if req.gemini_model.strip() else ""
+        cld_flag_ps = f"--model {_ps_quote(req.claude_model.strip())} " if req.claude_model.strip() else ""
+
+        bash_gemini_cmd = (
+            f"cat << 'PORTFOLIOLAB_EOF' | gemini {gem_flag_bash}-p \"\" -o text -e none\n"
+            f"{safe_prompt_bash}\n"
+            f"PORTFOLIOLAB_EOF"
+        )
+        bash_claude_cmd = (
+            f"cat << 'PORTFOLIOLAB_EOF' | claude {cld_flag_bash}-p --no-session-persistence --tools \"\" --output-format text\n"
+            f"{safe_prompt_bash}\n"
+            f"PORTFOLIOLAB_EOF"
+        )
+        ps_gemini_cmd = (
+            f"@'\n{safe_prompt_ps}\n'@ | gemini {gem_flag_ps}-p \"\" -o text -e none"
+        )
+        ps_claude_cmd = (
+            f"@'\n{safe_prompt_ps}\n'@ | claude {cld_flag_ps}-p --no-session-persistence --tools \"\" --output-format text"
+        )
+        return AIPromptResponse(
+            prompt=prompt,
+            bash_gemini_cmd=bash_gemini_cmd,
+            bash_claude_cmd=bash_claude_cmd,
+            ps_gemini_cmd=ps_gemini_cmd,
+            ps_claude_cmd=ps_claude_cmd,
+        )
 
     def _build_prompt(self, req: AIDesignRequest) -> str:
         p = req.profile

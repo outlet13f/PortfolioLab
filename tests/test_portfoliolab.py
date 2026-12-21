@@ -671,3 +671,245 @@ def test_yahoo_rate_limit_is_retried_but_other_errors_are_not(monkeypatch) -> No
     with pytest.raises(ValueError):
         market._with_rate_limit_retry("ZZZZ", bad_ticker)
     assert calls["n"] == 1
+
+
+def test_visitor_pc_cli_bridge_script_prompt_parse_and_relay(tmp_path: Path, monkeypatch) -> None:
+    import asyncio
+    import json
+    import threading
+    import urllib.error
+    import urllib.request
+    from http.server import ThreadingHTTPServer
+
+    import pytest
+
+    from portfoliolab import client_bridge
+
+    app = create_app(db_path=tmp_path / "test.db")
+    client = TestClient(app)
+    _seed_synthetic_market(client)
+
+    # 1. Zero-install /bridge.py endpoint embeds forwarded server URL safely and compiles cleanly
+    bridge_res = client.get(
+        "/bridge.py",
+        headers={"X-Forwarded-Proto": "https", "X-Forwarded-Host": "my-space.hf.space"},
+    )
+    assert bridge_res.status_code == 200
+    assert 'DEFAULT_SERVER_URL = "https://my-space.hf.space"' in bridge_res.text
+    compile(bridge_res.text, "portfoliolab_bridge.py", "exec")
+
+    # Malicious Host header must never inject Python code
+    bad_host_res = client.get(
+        "/bridge.py",
+        headers={"X-Forwarded-Proto": "https", "X-Forwarded-Host": 'evil.com"; import os; #'},
+    )
+    assert bad_host_res.status_code == 200
+    assert "import os; #" not in bad_host_res.text
+    compile(bad_host_res.text, "portfoliolab_bridge_safe.py", "exec")
+
+    # 2. Prompt & copy-paste terminal commands + raw CLI JSON parsing & backtest validation
+    req_payload = {
+        "profile": {
+            "goal": "BALANCED",
+            "account_type": "PENSION",
+            "market_preference": "KR_ONLY",
+            "risk_tolerance": "MODERATE",
+            "max_drawdown_limit": 15,
+            "base_currency": "KRW",
+        },
+        "provider": "gemini",
+        "gemini_model": "gemini-3-flash",
+        "claude_model": "sonnet",
+    }
+    prm_res = client.post("/api/ai/prompt", json=req_payload)
+    assert prm_res.status_code == 200
+    prm_body = prm_res.json()
+    assert "PORTFOLIOLAB_EOF" in prm_body["bash_gemini_cmd"]
+    assert "gemini -m gemini-3-flash" in prm_body["bash_gemini_cmd"]
+    assert "@'" in prm_body["ps_claude_cmd"]
+
+    sample_cli_stdout = """터미널 로그 안내...
+```json
+{
+  "advisor_commentary": "접속자 본인 PC CLI로 생성한 연금저축 자산배분입니다.",
+  "follow_up_questions": ["배당 비중을 더 늘릴까요?"],
+  "proposals": [
+    {
+      "title": "내 PC CLI 연금 밸런스",
+      "style_tag": "균형 성장형",
+      "summary": "S&P500과 미국채 10년물로 균형을 맞춥니다.",
+      "rebalance_freq": "QUARTERLY",
+      "benchmark": "360750",
+      "allocations": [
+        {"ticker": "360750", "name": "TIGER 미국S&P500", "weight": 60, "rationale": "성장 코어"},
+        {"ticker": "305080", "name": "TIGER 미국채10년선물", "weight": 40, "rationale": "안전 쿠션"}
+      ],
+      "key_risks": ["환율 변동성"]
+    }
+  ]
+}
+```"""
+    parsed_res = client.post(
+        "/api/ai/parse",
+        json={
+            "profile": req_payload["profile"],
+            "raw_output": sample_cli_stdout,
+            "provider_used": "내 PC Gemini CLI (터미널 붙여넣기)",
+        },
+    )
+    assert parsed_res.status_code == 200
+    parsed_body = parsed_res.json()
+    assert parsed_body["provider_used"] == "내 PC Gemini CLI (터미널 붙여넣기)"
+    assert len(parsed_body["proposals"]) == 1
+    assert parsed_body["proposals"][0]["metrics"] is not None
+
+    bad_parse = client.post(
+        "/api/ai/parse",
+        json={"profile": req_payload["profile"], "raw_output": "not json at all"},
+    )
+    assert bad_parse.status_code == 400
+
+    # 3. Server pairing relay: register -> status -> dispatch via /api/ai/design -> worker poll & result
+    reg_res = client.post(
+        "/api/cli-bridge/register",
+        json={
+            "platform": "macOS",
+            "hostname": "visitor-mac",
+            "ai_providers": {
+                "gemini": {"available": True, "command": "/usr/local/bin/gemini"},
+                "claude": {"available": False, "command": ""},
+            },
+        },
+    )
+    assert reg_res.status_code == 200
+    code = reg_res.json()["pairing_code"]
+    secret = reg_res.json()["bridge_secret"]
+
+    st_res = client.get(f"/api/cli-bridge/status/{code}")
+    assert st_res.status_code == 200 and st_res.json()["online"] is True
+
+    # Unauthorized poll must return 401
+    unauth = client.get(f"/api/cli-bridge/poll?code={code}&timeout=0.05", headers={"X-Bridge-Secret": "wrong"})
+    assert unauth.status_code == 401
+
+    hub = app.state.bridge_hub
+
+    async def _simulate_paired_roundtrip() -> None:
+        async def _fake_pc_worker() -> None:
+            job = await hub.poll_job(code=code, secret=secret, timeout=5.0)
+            assert job is not None and job["provider"] == "gemini"
+            hub.submit_result(
+                code=code,
+                secret=secret,
+                job_id=job["job_id"],
+                result={
+                    "ok": True,
+                    "provider_used": "내 PC Gemini CLI (gemini-3-flash)",
+                    "raw_output": sample_cli_stdout,
+                    "error": "",
+                },
+            )
+
+        worker_task = asyncio.create_task(_fake_pc_worker())
+        dispatched = await hub.dispatch_job(
+            code=code,
+            provider="gemini",
+            prompt="test prompt",
+            gemini_model="gemini-3-flash",
+            claude_model="sonnet",
+            timeout=5.0,
+        )
+        await worker_task
+        assert dispatched["ok"] is True
+        assert dispatched["provider_used"] == "내 PC Gemini CLI (gemini-3-flash)"
+
+    asyncio.run(_simulate_paired_roundtrip())
+
+    # End-to-end HTTP /api/ai/design using background worker thread on TestClient
+    def _bg_bridge_responder() -> None:
+        poll_r = client.get(
+            f"/api/cli-bridge/poll?code={code}&timeout=5.0",
+            headers={"X-Bridge-Secret": secret},
+        )
+        job = poll_r.json()["job"]
+        assert job is not None
+        client.post(
+            "/api/cli-bridge/result",
+            headers={"X-Bridge-Secret": secret},
+            json={
+                "code": code,
+                "job_id": job["job_id"],
+                "ok": True,
+                "provider_used": "내 PC Gemini CLI (페어링)",
+                "raw_output": sample_cli_stdout,
+            },
+        )
+
+    worker = threading.Thread(target=_bg_bridge_responder, daemon=True)
+    worker.start()
+    design_res = client.post(
+        "/api/ai/design",
+        json={
+            **req_payload,
+            "execution_target": "client_bridge",
+            "bridge_code": code,
+        },
+    )
+    worker.join(timeout=5.0)
+    assert design_res.status_code == 200
+    assert design_res.json()["provider_used"] == "내 PC Gemini CLI (페어링)"
+    assert design_res.json()["proposals"][0]["metrics"] is not None
+
+    # 4. Localhost 127.0.0.1 HTTP bridge server (PNA CORS + Origin allowlist + /invoke)
+    monkeypatch.setattr(
+        client_bridge,
+        "invoke_local_cli",
+        lambda **kwargs: {
+            "ok": True,
+            "provider_used": "내 PC Claude CLI (sonnet)",
+            "raw_output": sample_cli_stdout,
+        },
+    )
+    b_state = client_bridge.BridgeState(
+        server_url="https://demo.onrender.com",
+        allowed_origins={"https://demo.onrender.com"},
+        allow_any_origin=False,
+    )
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), client_bridge.make_http_handler(b_state))
+    port = httpd.server_address[1]
+    srv_thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    srv_thread.start()
+    try:
+        # Allowed origin preflight includes Access-Control-Allow-Private-Network: true
+        opt_req = urllib.request.Request(
+            f"http://127.0.0.1:{port}/invoke",
+            method="OPTIONS",
+            headers={"Origin": "https://demo.onrender.com"},
+        )
+        with urllib.request.urlopen(opt_req, timeout=5.0) as opt_resp:
+            assert opt_resp.status == 204
+            assert opt_resp.headers.get("Access-Control-Allow-Private-Network") == "true"
+
+        # Disallowed external origin is rejected with 403
+        evil_req = urllib.request.Request(
+            f"http://127.0.0.1:{port}/health",
+            method="GET",
+            headers={"Origin": "https://attacker.example.com"},
+        )
+        with pytest.raises(urllib.error.HTTPError) as exc_info:
+            urllib.request.urlopen(evil_req, timeout=5.0)
+        assert exc_info.value.code == 403
+
+        # Allowed origin /invoke returns visitor PC CLI output
+        inv_req = urllib.request.Request(
+            f"http://127.0.0.1:{port}/invoke",
+            data=json.dumps({"provider": "claude", "prompt": "hello"}).encode("utf-8"),
+            method="POST",
+            headers={"Origin": "https://demo.onrender.com", "Content-Type": "application/json"},
+        )
+        with urllib.request.urlopen(inv_req, timeout=5.0) as inv_resp:
+            inv_data = json.loads(inv_resp.read().decode("utf-8"))
+            assert inv_data["ok"] is True
+            assert inv_data["provider_used"] == "내 PC Claude CLI (sonnet)"
+    finally:
+        httpd.shutdown()

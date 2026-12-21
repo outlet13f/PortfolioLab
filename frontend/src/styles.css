@@ -660,7 +660,11 @@ input[type="checkbox"] {
   gap: 0.75rem;
 }
 
-/* Native Modal Dialog (`modern-web-guidance: light-dismiss-a-dialog`) */
+/* Native Modal Dialog (`modern-web-guidance: dialog` & `light-dismiss-a-dialog`) */
+dialog:modal {
+  overscroll-behavior: contain;
+}
+
 dialog.app-dialog {
   border: 1px solid var(--border-strong);
   border-radius: var(--radius);
@@ -677,6 +681,8 @@ dialog.app-dialog {
 dialog.app-dialog::backdrop {
   background-color: rgba(15, 23, 42, 0.5);
   backdrop-filter: blur(2px);
+  overflow: hidden;
+  overscroll-behavior: contain;
 }
 
 .report-pre {
@@ -739,4 +745,97 @@ dialog.app-dialog::backdrop {
   border: 1px solid var(--border);
   border-radius: 0.5rem;
   background: #f1f5f9;
+}
+
+/* Client PC CLI connection card & terminal snippets */
+.cli-connect-box {
+  border: 1px solid var(--border);
+  border-radius: 0.6rem;
+  padding: 0.8rem 0.9rem;
+  background: var(--surface-muted);
+  margin-block-end: 0.95rem;
+}
+
+.cli-connect-box.is-connected {
+  background: #ecfdf5;
+  border-color: #6ee7b7;
+}
+
+.code-snippet-box {
+  background: #0f172a;
+  color: #f8fafc;
+  border: 1px solid #334155;
+  border-radius: 0.5rem;
+  padding: 0.75rem 0.9rem;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 0.83rem;
+  line-height: 1.45;
+  overflow-x: auto;
+  max-block-size: 220px;
+  overflow-y: auto;
+  white-space: pre-wrap;
+  word-break: break-all;
+  margin: 0.35rem 0 0;
+}
+
+/* Copy Button & Accessible Live Confirmation Bubble (`modern-web-guidance: copy-button`) */
+.copy-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+}
+
+.copy-button {
+  min-inline-size: 24px;
+  min-block-size: 32px;
+}
+
+.copy-button .copy-icon-ok {
+  display: none;
+}
+
+.copy-button[data-copied] {
+  border-color: var(--positive);
+  color: var(--positive);
+  background: var(--positive-bg);
+}
+
+.copy-button[data-copied] .copy-icon-default {
+  display: none;
+}
+
+.copy-button[data-copied] .copy-icon-ok {
+  display: inline-block;
+}
+
+.copy-button[data-failed] {
+  border-color: var(--negative);
+  color: var(--negative);
+  background: var(--negative-bg);
+}
+
+.copy-tip {
+  font-size: 0.76rem;
+  font-weight: 700;
+  color: var(--positive);
+  opacity: 0;
+  transition: opacity 0.16s ease;
+  pointer-events: none;
+  white-space: nowrap;
+}
+
+.copy-button[data-copied] + .copy-tip {
+  opacity: 1;
+}
+
+.copy-button[data-failed] + .copy-tip {
+  color: var(--negative);
+  opacity: 1;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .copy-tip {
+    transition: opacity 0.05s linear;
+  }
 }

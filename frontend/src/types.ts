@@ -12,6 +12,7 @@ export type CurrencyCode = 'USD' | 'KRW';
 export type AccountType = 'GENERAL' | 'PENSION' | 'ISA' | 'IRP';
 export type RebalanceFreq = 'NONE' | 'MONTHLY' | 'QUARTERLY' | 'YEARLY' | 'BAND_5';
 export type AIProviderType = 'auto' | 'gemini' | 'claude' | 'rule';
+export type AIExecutionTarget = 'auto' | 'server' | 'client_bridge';
 
 export interface InstrumentInfo {
   ticker: string;
@@ -161,6 +162,40 @@ export interface AIDesignResponse {
   proposals: PortfolioProposal[];
 }
 
+export interface AIPromptResponse {
+  prompt: string;
+  bash_gemini_cmd: string;
+  bash_claude_cmd: string;
+  ps_gemini_cmd: string;
+  ps_claude_cmd: string;
+}
+
+export interface ClientCLIProviderMap {
+  gemini?: { available: boolean; command: string };
+  claude?: { available: boolean; command: string };
+}
+
+export interface BridgeStatusResponse {
+  found: boolean;
+  online: boolean;
+  code: string;
+  platform: string;
+  hostname: string;
+  ai_providers: ClientCLIProviderMap;
+  last_seen_sec?: number | null;
+}
+
+export interface LocalhostBridgeHealth {
+  status: string;
+  mode: string;
+  pairing_code?: string;
+  relay_connected?: boolean;
+  server_url?: string;
+  platform: string;
+  hostname: string;
+  ai_providers: ClientCLIProviderMap;
+}
+
 export interface ModelOption {
   value: string;
   label: string;
@@ -272,6 +307,7 @@ export interface HealthStatus {
     {
       available: boolean;
       command: string;
+      api_key?: boolean;
       models?: ModelOption[];
       default_model?: string;
     }

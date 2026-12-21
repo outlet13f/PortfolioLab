@@ -22,34 +22,40 @@ import {
   Compass,
   Download,
   FolderOpen,
+  Laptop,
   Lock,
   PieChart as PieIcon,
   Plus,
   RefreshCw,
   Save,
   Sparkles,
+  Terminal,
   Trash2,
   TrendingUp,
   Unlock,
   Upload,
 } from 'lucide-react';
 import { api } from './api';
+import { ClientCliModal, useDialogLightDismiss } from './ClientCliModal';
 import { DiscoverPanel } from './DiscoverPanel';
 import { PresetEvidencePanel } from './PresetEvidence';
 import { SimulationBasisCard } from './SimulationBasis';
 import { MoneyInput, formatHumanAmount } from './MoneyInput';
 import type {
   AIDesignResponse,
+  AIPromptResponse,
   AIProviderType,
   AccountType,
   AllocationItem,
   BacktestResponse,
+  BridgeStatusResponse,
   CurrencyCode,
   HealthStatus,
   HoldingItem,
   InstrumentInfo,
   InterviewMessage,
   InvestorProfile,
+  LocalhostBridgeHealth,
   PortfolioProposal,
   PortfolioRecord,
   PresetEvidence,
@@ -141,27 +147,7 @@ const INITIAL_ALLOCATIONS: AllocationItem[] = [
   },
 ];
 
-function useLightDismissFallback(dialogRef: React.RefObject<HTMLDialogElement | null>) {
-  useEffect(() => {
-    const dialog = dialogRef.current;
-    if (!dialog) return;
-    if (!('closedBy' in HTMLDialogElement.prototype)) {
-      const handler = (event: MouseEvent) => {
-        if (event.target !== dialog) return;
-        const rect = dialog.getBoundingClientRect();
-        const isDialogContent =
-          rect.top <= event.clientY &&
-          event.clientY <= rect.top + rect.height &&
-          rect.left <= event.clientX &&
-          event.clientX <= rect.left + rect.width;
-        if (isDialogContent) return;
-        dialog.close();
-      };
-      dialog.addEventListener('click', handler);
-      return () => dialog.removeEventListener('click', handler);
-    }
-  }, [dialogRef]);
-}
+const BRIDGE_STORAGE_KEY = 'portfoliolab_bridge_code';
 
 function formatMoney(val: number, currency: CurrencyCode): string {
   const sym = currency === 'KRW' ? '₩' : '$';
@@ -219,6 +205,14 @@ export default function App() {
   const [aiResult, setAiResult] = useState<AIDesignResponse | null>(null);
   const [aiLoading, setAiLoading] = useState(false);
 
+  // Visitor PC CLI Bridge & Manual Terminal Paste state
+  const [localBridge, setLocalBridge] = useState<LocalhostBridgeHealth | null>(null);
+  const [pairedBridge, setPairedBridge] = useState<BridgeStatusResponse | null>(null);
+  const [bridgeChecking, setBridgeChecking] = useState(false);
+  const [cliModalTab, setCliModalTab] = useState<'bridge' | 'paste'>('bridge');
+  const [promptBundle, setPromptBundle] = useState<AIPromptResponse | null>(null);
+  const [promptLoading, setPromptLoading] = useState(false);
+
   // Holdings & Rebalance state
   const [holdings, setHoldings] = useState<HoldingItem[]>([]);
   const [additionalCash, setAdditionalCash] = useState(1_000_000);
@@ -248,9 +242,10 @@ export default function App() {
   const presetDialogRef = useRef<HTMLDialogElement | null>(null);
   const savedDialogRef = useRef<HTMLDialogElement | null>(null);
   const reportDialogRef = useRef<HTMLDialogElement | null>(null);
-  useLightDismissFallback(presetDialogRef);
-  useLightDismissFallback(savedDialogRef);
-  useLightDismissFallback(reportDialogRef);
+  const cliDialogRef = useRef<HTMLDialogElement | null>(null);
+  useDialogLightDismiss(presetDialogRef);
+  useDialogLightDismiss(savedDialogRef);
+  useDialogLightDismiss(reportDialogRef);
 
   const panelRefs = {
     equity: useRef<HTMLDivElement | null>(null),
@@ -278,13 +273,93 @@ export default function App() {
     return () => cleanups.forEach((fn) => fn());
   }, [activeChartTab]);
 
-  // Initial load
+  const probeLocalhostCli = useCallback(async () => {
+    setBridgeChecking(true);
+    try {
+      const detected = await api.probeLocalhostBridge();
+      setLocalBridge(detected);
+    } finally {
+      setBridgeChecking(false);
+    }
+  }, []);
+
+  const connectPairingCode = useCallback(async (rawCode: string, silent = false) => {
+    const cleaned = rawCode.trim().toUpperCase();
+    if (!cleaned) return;
+    setBridgeChecking(true);
+    try {
+      const status = await api.getBridgeStatus(cleaned);
+      if (!status.found || !status.online) {
+        if (silent) {
+          setPairedBridge(null);
+          return;
+        }
+        throw new Error(
+          status.found
+            ? `페어링 코드(${cleaned})의 내 PC 브리지 응답이 끊어졌습니다. 터미널에서 브리지가 실행 중인지 확인해 주세요.`
+            : `페어링 코드(${cleaned})를 찾을 수 없습니다. 내 PC 터미널에 표시된 6자리 코드를 확인해 주세요.`,
+        );
+      }
+      setPairedBridge(status);
+      try {
+        window.localStorage.setItem(BRIDGE_STORAGE_KEY, status.code);
+      } catch {
+        // ignore storage quota/privacy errors
+      }
+      if (!silent) {
+        setStatusMsg({
+          type: 'info',
+          text: `내 PC CLI 브리지(${status.platform} · 코드 ${status.code})가 연결되었습니다.`,
+        });
+      }
+    } finally {
+      setBridgeChecking(false);
+    }
+  }, []);
+
+  const disconnectPairing = useCallback(() => {
+    setPairedBridge(null);
+    try {
+      window.localStorage.removeItem(BRIDGE_STORAGE_KEY);
+    } catch {
+      // ignore
+    }
+    setStatusMsg({ type: 'info', text: '내 PC 페어링 연결을 해제했습니다.' });
+  }, []);
+
+  // Initial load + visitor PC CLI auto-discovery
   useEffect(() => {
     api.getHealth().then(setHealth).catch(() => {});
     api.getPresets().then(setPresets).catch(() => {});
     api.listPortfolios().then(setSavedPortfolios).catch(() => {});
     api.getHoldings().then(setHoldings).catch(() => {});
-  }, []);
+
+    void api.probeLocalhostBridge().then((detected) => {
+      if (detected) setLocalBridge(detected);
+    });
+
+    const params = new URLSearchParams(window.location.search);
+    const urlBridgeCode = params.get('bridge')?.trim().toUpperCase();
+    if (urlBridgeCode) {
+      setActivePage('ai');
+      void connectPairingCode(urlBridgeCode, false).catch((err) => {
+        setStatusMsg({ type: 'error', text: err instanceof Error ? err.message : '페어링 연결 실패' });
+      });
+      params.delete('bridge');
+      const nextSearch = params.toString();
+      const nextUrl = `${window.location.pathname}${nextSearch ? `?${nextSearch}` : ''}${window.location.hash}`;
+      window.history.replaceState({}, '', nextUrl);
+    } else {
+      try {
+        const savedCode = window.localStorage.getItem(BRIDGE_STORAGE_KEY);
+        if (savedCode) {
+          void connectPairingCode(savedCode, true);
+        }
+      } catch {
+        // ignore
+      }
+    }
+  }, [connectPairingCode]);
 
   // Measured preset evidence is computed in the background on the server: poll until ready.
   useEffect(() => {
@@ -625,7 +700,68 @@ export default function App() {
     URL.revokeObjectURL(url);
   };
 
-  // AI Interview & Design
+  const resolvedGeminiModel =
+    geminiModelChoice === '__custom__' ? customGeminiModel.trim() : geminiModelChoice;
+  const resolvedClaudeModel =
+    claudeModelChoice === '__custom__' ? customClaudeModel.trim() : claudeModelChoice;
+
+  const refreshPromptBundle = useCallback(async () => {
+    setPromptLoading(true);
+    try {
+      const bundle = await api.buildAIPrompt({
+        profile,
+        messages,
+        holdings,
+        provider: aiProvider,
+        gemini_model: resolvedGeminiModel,
+        claude_model: resolvedClaudeModel,
+      });
+      setPromptBundle(bundle);
+    } catch (err) {
+      setStatusMsg({ type: 'error', text: err instanceof Error ? err.message : '프롬프트 생성 실패' });
+    } finally {
+      setPromptLoading(false);
+    }
+  }, [profile, messages, holdings, aiProvider, resolvedGeminiModel, resolvedClaudeModel]);
+
+  const openCliModal = useCallback(
+    (mode: 'bridge' | 'paste') => {
+      setCliModalTab(mode);
+      if (mode === 'paste') {
+        void refreshPromptBundle();
+      } else {
+        void probeLocalhostCli();
+        if (pairedBridge?.code) {
+          void connectPairingCode(pairedBridge.code, true);
+        }
+      }
+      cliDialogRef.current?.showModal();
+    },
+    [refreshPromptBundle, probeLocalhostCli, pairedBridge?.code, connectPairingCode],
+  );
+
+  const handleApplyRawCliOutput = useCallback(
+    async (rawOutput: string, providerLabel: string): Promise<AIDesignResponse> => {
+      const res = await api.parseAIRawOutput({
+        profile,
+        raw_output: rawOutput,
+        provider_used: providerLabel,
+      });
+      setAiResult(res);
+      setMessages((prev) => [
+        ...prev,
+        {
+          role: 'assistant',
+          content: `[${res.provider_used}] ${res.advisor_commentary}`,
+        },
+      ]);
+      setStatusMsg({ type: 'info', text: '내 PC CLI 출력 결과를 검증하고 과거 시세 백테스트를 완료했습니다.' });
+      return res;
+    },
+    [profile],
+  );
+
+  // AI Interview & Design (automatically uses visitor's PC CLI when connected)
   const runAIDesign = async (extraUserMessage?: string) => {
     let nextMessages = messages;
     if (extraUserMessage && extraUserMessage.trim()) {
@@ -635,19 +771,59 @@ export default function App() {
     }
     setAiLoading(true);
     setStatusMsg(null);
-    const resolvedGeminiModel =
-      geminiModelChoice === '__custom__' ? customGeminiModel.trim() : geminiModelChoice;
-    const resolvedClaudeModel =
-      claudeModelChoice === '__custom__' ? customClaudeModel.trim() : claudeModelChoice;
     try {
-      const res = await api.designWithAI({
-        profile,
-        messages: nextMessages,
-        holdings,
-        provider: aiProvider,
-        gemini_model: resolvedGeminiModel,
-        claude_model: resolvedClaudeModel,
-      });
+      let res: AIDesignResponse;
+      const canUseLocalhost =
+        aiProvider !== 'rule' &&
+        localBridge !== null &&
+        (aiProvider === 'gemini'
+          ? Boolean(localBridge.ai_providers.gemini?.available)
+          : aiProvider === 'claude'
+            ? Boolean(localBridge.ai_providers.claude?.available)
+            : Boolean(localBridge.ai_providers.gemini?.available || localBridge.ai_providers.claude?.available));
+
+      if (canUseLocalhost) {
+        const { prompt } = await api.buildAIPrompt({
+          profile,
+          messages: nextMessages,
+          holdings,
+          provider: aiProvider,
+          gemini_model: resolvedGeminiModel,
+          claude_model: resolvedClaudeModel,
+        });
+        const localOut = await api.invokeLocalhostBridge({
+          provider: aiProvider,
+          prompt,
+          gemini_model: resolvedGeminiModel,
+          claude_model: resolvedClaudeModel,
+        });
+        res = await api.parseAIRawOutput({
+          profile,
+          raw_output: localOut.raw_output,
+          provider_used: localOut.provider_used,
+        });
+      } else if (aiProvider !== 'rule' && pairedBridge?.online) {
+        res = await api.designWithAI({
+          profile,
+          messages: nextMessages,
+          holdings,
+          provider: aiProvider,
+          gemini_model: resolvedGeminiModel,
+          claude_model: resolvedClaudeModel,
+          execution_target: 'client_bridge',
+          bridge_code: pairedBridge.code,
+        });
+      } else {
+        res = await api.designWithAI({
+          profile,
+          messages: nextMessages,
+          holdings,
+          provider: aiProvider,
+          gemini_model: resolvedGeminiModel,
+          claude_model: resolvedClaudeModel,
+        });
+      }
+
       setAiResult(res);
       setMessages([
         ...nextMessages,
@@ -877,13 +1053,15 @@ export default function App() {
   const pm = backtest?.portfolio_metrics;
   const bm = backtest?.benchmark_metrics;
   const corrTickers = backtest ? Object.keys(backtest.correlation_matrix) : [];
+  const activeClientProviders = localBridge?.ai_providers ?? (pairedBridge?.online ? pairedBridge.ai_providers : null);
+  const isClientCliConnected = Boolean(localBridge || pairedBridge?.online);
 
   return (
     <div>
       {/* Sticky Header */}
       <header className="app-header">
         <div className="header-inner">
-          <div className="brand-group">
+          <div className="brand-group" style={{ flexWrap: 'wrap' }}>
             <h1 className="brand-title">
               <PieIcon size={22} color="#1d4ed8" />
               PortfolioLab
@@ -891,12 +1069,35 @@ export default function App() {
             {health && (
               <>
                 <span className="badge">USD/KRW {health.fx_usdkrw.toLocaleString('ko-KR')}원</span>
-                <span className={`badge ${health.ai_providers.gemini?.available ? 'badge-ok' : ''}`}>
-                  Gemini CLI {health.ai_providers.gemini?.available ? '연결됨' : '미감지'}
-                </span>
-                <span className={`badge ${health.ai_providers.claude?.available ? 'badge-ok' : ''}`}>
-                  Claude CLI {health.ai_providers.claude?.available ? '연결됨' : '미감지'}
-                </span>
+                {activeClientProviders ? (
+                  <>
+                    <span className={`badge ${activeClientProviders.gemini?.available ? 'badge-ok' : ''}`}>
+                      내 PC Gemini CLI {activeClientProviders.gemini?.available ? '연결됨' : '미감지'}
+                    </span>
+                    <span className={`badge ${activeClientProviders.claude?.available ? 'badge-ok' : ''}`}>
+                      내 PC Claude CLI {activeClientProviders.claude?.available ? '연결됨' : '미감지'}
+                    </span>
+                  </>
+                ) : (
+                  <>
+                    <span className={`badge ${health.ai_providers.gemini?.available ? 'badge-ok' : ''}`}>
+                      {health.ai_providers.gemini?.api_key && !health.ai_providers.gemini?.command.startsWith('/')
+                        ? '서버 Gemini API 연결됨'
+                        : `Gemini CLI ${health.ai_providers.gemini?.available ? '연결됨' : '미감지'}`}
+                    </span>
+                    <span className={`badge ${health.ai_providers.claude?.available ? 'badge-ok' : ''}`}>
+                      Claude CLI {health.ai_providers.claude?.available ? '연결됨' : '미감지'}
+                    </span>
+                  </>
+                )}
+                <button
+                  type="button"
+                  className={`btn btn-sm no-print ${isClientCliConnected ? 'badge-ok' : ''}`}
+                  onClick={() => openCliModal('bridge')}
+                >
+                  <Laptop size={14} aria-hidden="true" />
+                  {isClientCliConnected ? '내 PC CLI 설정' : '내 PC CLI 연결'}
+                </button>
               </>
             )}
           </div>
@@ -1183,6 +1384,32 @@ export default function App() {
                   />
                 </div>
 
+                <div className={`cli-connect-box ${isClientCliConnected ? 'is-connected' : ''}`}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '0.5rem', flexWrap: 'wrap' }}>
+                    <strong style={{ fontSize: '0.86rem', display: 'inline-flex', alignItems: 'center', gap: '0.35rem' }}>
+                      <Laptop size={16} color={isClientCliConnected ? '#047857' : '#1d4ed8'} aria-hidden="true" />
+                      {localBridge
+                        ? `내 PC 로컬 CLI 브리지 자동 연결됨 (${localBridge.platform})`
+                        : pairedBridge?.online
+                          ? `내 PC CLI 페어링 연결됨 (${pairedBridge.platform} · 코드 ${pairedBridge.code})`
+                          : '내 PC의 Gemini · Claude CLI 사용하기'}
+                    </strong>
+                    <div className="btn-group">
+                      <button type="button" className="btn btn-sm" onClick={() => openCliModal('bridge')}>
+                        <Laptop size={13} aria-hidden="true" /> {isClientCliConnected ? '연결 관리' : '브리지 연결'}
+                      </button>
+                      <button type="button" className="btn btn-sm" onClick={() => openCliModal('paste')}>
+                        <Terminal size={13} aria-hidden="true" /> 명령어 복사·붙여넣기
+                      </button>
+                    </div>
+                  </div>
+                  <p style={{ margin: '0.35rem 0 0', fontSize: '0.79rem', color: 'var(--text-muted)' }}>
+                    {isClientCliConnected
+                      ? '아래 생성 버튼이나 인터뷰 채팅 전송 시 접속하신 본인 PC의 CLI가 자동으로 호출됩니다.'
+                      : '원격 서버에 배포된 상태에서도 브리지 한 줄 실행 또는 터미널 복사·붙여넣기로 본인 PC의 무료 CLI를 바로 쓸 수 있습니다.'}
+                  </p>
+                </div>
+
                 <div className="field">
                   <label htmlFor={`${baseId}-provider`}>AI 설계 엔진</label>
                   <select
@@ -1191,9 +1418,13 @@ export default function App() {
                     value={aiProvider}
                     onChange={(e) => setAiProvider(e.target.value as AIProviderType)}
                   >
-                    <option value="auto">자동 선택 (Gemini CLI → Claude CLI → 정량 규칙)</option>
-                    <option value="gemini">Gemini CLI 직접 호출</option>
-                    <option value="claude">Claude CLI 직접 호출</option>
+                    <option value="auto">
+                      {isClientCliConnected
+                        ? '자동 선택 (내 PC Gemini CLI → 내 PC Claude CLI → 정량 규칙)'
+                        : '자동 선택 (Gemini CLI → Claude CLI → 정량 규칙)'}
+                    </option>
+                    <option value="gemini">{isClientCliConnected ? '내 PC Gemini CLI 직접 호출' : 'Gemini CLI 직접 호출'}</option>
+                    <option value="claude">{isClientCliConnected ? '내 PC Claude CLI 직접 호출' : 'Claude CLI 직접 호출'}</option>
                     <option value="rule">정량 규칙 아키텍트 (초고속 오프라인)</option>
                   </select>
                 </div>
@@ -2881,6 +3112,22 @@ export default function App() {
           srcDoc={reportHtml}
         />
       </dialog>
+
+      {/* ==================== MODAL 4: VISITOR PC CLI BRIDGE & PASTE (`closedby="any"`) ==================== */}
+      <ClientCliModal
+        dialogRef={cliDialogRef}
+        initialTab={cliModalTab}
+        localBridge={localBridge}
+        pairedBridge={pairedBridge}
+        bridgeChecking={bridgeChecking}
+        onProbeLocalhost={probeLocalhostCli}
+        onConnectPairingCode={(code) => connectPairingCode(code, false)}
+        onDisconnectPairing={disconnectPairing}
+        promptBundle={promptBundle}
+        promptLoading={promptLoading}
+        onRefreshPrompt={refreshPromptBundle}
+        onSubmitRawCliOutput={handleApplyRawCliOutput}
+      />
     </div>
   );
 }
