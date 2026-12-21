@@ -11,6 +11,7 @@ AccountType = Literal["GENERAL", "PENSION", "ISA", "IRP"]
 RebalanceFreq = Literal["NONE", "MONTHLY", "QUARTERLY", "YEARLY", "BAND_5"]
 AIProviderType = Literal["auto", "gemini", "claude", "rule"]
 AIExecutionTarget = Literal["auto", "server", "client_bridge"]
+SimulationModelKey = Literal["GBM", "BOOTSTRAP", "REGIME_FAT_TAIL", "EARLY_CRASH"]
 
 
 class InstrumentInfo(BaseModel):
@@ -259,6 +260,10 @@ class SimulationRequest(BaseModel):
     goal_amount: float = Field(300_000_000, ge=0)
     base_currency: CurrencyCode = "KRW"
     num_paths: int = Field(1000, ge=100, le=3000)
+    primary_model: SimulationModelKey = "GBM"
+    retirement_years: int = Field(0, ge=0, le=50, description="Years of post-accumulation retirement withdrawals (0 disables)")
+    monthly_withdrawal: float = Field(0.0, ge=0.0, description="Target monthly retirement withdrawal in Year-0 purchasing power")
+    withdrawal_inflation_adjusted: bool = True
 
 
 class SimulationYearPoint(BaseModel):
@@ -322,13 +327,60 @@ class SimulationBasis(BaseModel):
     cautions: list[str] = []
 
 
+class RetirementYearPoint(BaseModel):
+    year: int = Field(..., description="Total year index (horizon_years .. horizon_years + retirement_years)")
+    retirement_year: int = Field(..., description="Years into retirement (0 .. retirement_years)")
+    p10: float
+    p25: float
+    p50: float
+    p75: float
+    p90: float
+    real_p50: float
+    survival_prob_pct: float
+    monthly_withdrawal_nominal: float
+
+
+class RetirementSimulationResult(BaseModel):
+    retirement_years: int
+    monthly_withdrawal_real: float
+    first_year_monthly_withdrawal_nominal: float
+    withdrawal_inflation_adjusted: bool
+    survival_prob_pct: float
+    depletion_prob_pct: float
+    median_depletion_years: int | None = None
+    final_p10: float
+    final_p50: float
+    final_p90: float
+    real_final_p50: float
+    safe_monthly_withdrawal_90pct: float = Field(
+        ..., description="Estimated max monthly withdrawal (in today's purchasing power) for >=90% survival"
+    )
+    yearly_projections: list[RetirementYearPoint] = []
+
+
+class SimulationModelResult(BaseModel):
+    key: SimulationModelKey
+    label: str
+    short_label: str
+    methodology: str
+    data_note: str
+    summary: SimulationSummary
+    median_path_mdd_pct: float
+    p90_path_mdd_pct: float
+    yearly_projections: list[SimulationYearPoint]
+    retirement: RetirementSimulationResult | None = None
+
+
 class SimulationResponse(BaseModel):
     base_currency: CurrencyCode
     fx_rate_used: float
+    primary_model: SimulationModelKey = "GBM"
     summary: SimulationSummary
     yearly_projections: list[SimulationYearPoint]
     warnings: list[str] = []
     basis: SimulationBasis | None = None
+    model_comparisons: list[SimulationModelResult] = []
+    retirement: RetirementSimulationResult | None = None
 
 
 class DiscoverRequest(BaseModel):

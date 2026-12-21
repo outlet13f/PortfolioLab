@@ -13,6 +13,7 @@ export type AccountType = 'GENERAL' | 'PENSION' | 'ISA' | 'IRP';
 export type RebalanceFreq = 'NONE' | 'MONTHLY' | 'QUARTERLY' | 'YEARLY' | 'BAND_5';
 export type AIProviderType = 'auto' | 'gemini' | 'claude' | 'rule';
 export type AIExecutionTarget = 'auto' | 'server' | 'client_bridge';
+export type SimulationModelKey = 'GBM' | 'BOOTSTRAP' | 'REGIME_FAT_TAIL' | 'EARLY_CRASH';
 
 export interface InstrumentInfo {
   ticker: string;
@@ -258,13 +259,58 @@ export interface SimulationBasis {
   cautions: string[];
 }
 
+export interface RetirementYearPoint {
+  year: number;
+  retirement_year: number;
+  p10: number;
+  p25: number;
+  p50: number;
+  p75: number;
+  p90: number;
+  real_p50: number;
+  survival_prob_pct: number;
+  monthly_withdrawal_nominal: number;
+}
+
+export interface RetirementSimulationResult {
+  retirement_years: number;
+  monthly_withdrawal_real: number;
+  first_year_monthly_withdrawal_nominal: number;
+  withdrawal_inflation_adjusted: boolean;
+  survival_prob_pct: number;
+  depletion_prob_pct: number;
+  median_depletion_years?: number | null;
+  final_p10: number;
+  final_p50: number;
+  final_p90: number;
+  real_final_p50: number;
+  safe_monthly_withdrawal_90pct: number;
+  yearly_projections: RetirementYearPoint[];
+}
+
+export interface SimulationModelResult {
+  key: SimulationModelKey;
+  label: string;
+  short_label: string;
+  methodology: string;
+  data_note: string;
+  summary: SimulationSummary;
+  median_path_mdd_pct: number;
+  p90_path_mdd_pct: number;
+  yearly_projections: SimulationYearPoint[];
+  retirement?: RetirementSimulationResult | null;
+}
+
 export interface SimulationResponse {
   base_currency: CurrencyCode;
   fx_rate_used: number;
+  primary_model?: SimulationModelKey;
   summary: SimulationSummary;
   yearly_projections: SimulationYearPoint[];
   warnings: string[];
   basis?: SimulationBasis | null;
+  model_comparisons?: SimulationModelResult[];
+  retirement?: RetirementSimulationResult | null;
 }
 
 export interface DiscoverPortfolioItem {

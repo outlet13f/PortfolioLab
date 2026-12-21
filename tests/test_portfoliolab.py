@@ -913,3 +913,98 @@ def test_visitor_pc_cli_bridge_script_prompt_parse_and_relay(tmp_path: Path, mon
             assert inv_data["provider_used"] == "내 PC Claude CLI (sonnet)"
     finally:
         httpd.shutdown()
+
+
+def test_multi_model_future_simulations_and_fire_retirement(tmp_path: Path) -> None:
+    app = create_app(db_path=tmp_path / "test.db")
+    client = TestClient(app)
+    _seed_synthetic_market(client)
+
+    # Truncate 360750 to a short recent history so BOOTSTRAP exercises SPY proxy extension
+    storage = app.state.storage
+    with storage._connect() as conn:
+        conn.execute("DELETE FROM price_cache WHERE ticker = '360750' AND trade_date < '2023-06-01'")
+
+    sim_resp = client.post(
+        "/api/simulate",
+        json={
+            "allocations": [{"ticker": "360750", "weight": 80}, {"ticker": "305080", "weight": 20}],
+            "horizon_years": 10,
+            "lookback_years": 5,
+            "initial_capital": 50_000_000,
+            "monthly_contribution": 1_000_000,
+            "annual_contribution_growth_pct": 2.0,
+            "inflation_pct": 2.5,
+            "goal_amount": 300_000_000,
+            "base_currency": "KRW",
+            "num_paths": 400,
+            "primary_model": "REGIME_FAT_TAIL",
+            "retirement_years": 20,
+            "monthly_withdrawal": 2_000_000,
+            "withdrawal_inflation_adjusted": True,
+        },
+    )
+    assert sim_resp.status_code == 200
+    body = sim_resp.json()
+
+    assert body["primary_model"] == "REGIME_FAT_TAIL"
+    comps = {m["key"]: m for m in body["model_comparisons"]}
+    assert set(comps.keys()) == {"GBM", "BOOTSTRAP", "REGIME_FAT_TAIL", "EARLY_CRASH"}
+
+    for m in comps.values():
+        ms = m["summary"]
+        assert ms["final_p10"] <= ms["final_p50"] <= ms["final_p90"]
+        assert len(m["yearly_projections"]) == 11
+        assert m["p90_path_mdd_pct"] >= m["median_path_mdd_pct"] >= 0.0
+        ret = m["retirement"]
+        assert ret is not None
+        assert ret["retirement_years"] == 20
+        assert len(ret["yearly_projections"]) == 21
+        assert 0.0 <= ret["survival_prob_pct"] <= 100.0
+        assert ret["safe_monthly_withdrawal_90pct"] > 0.0
+
+    # Primary model top-level fields match REGIME_FAT_TAIL selection
+    assert body["summary"]["final_p50"] == comps["REGIME_FAT_TAIL"]["summary"]["final_p50"]
+    assert body["retirement"]["survival_prob_pct"] == comps["REGIME_FAT_TAIL"]["retirement"]["survival_prob_pct"]
+
+    # Proxy extension was used for short-lived 360750 in BOOTSTRAP
+    assert "프록시 연장" in comps["BOOTSTRAP"]["data_note"]
+
+    # Early crash stress imposes larger median path drawdown and lower P10 than smooth Gaussian GBM on equity-heavy mix
+    assert comps["EARLY_CRASH"]["median_path_mdd_pct"] > comps["GBM"]["median_path_mdd_pct"]
+    assert comps["EARLY_CRASH"]["summary"]["final_p10"] < comps["GBM"]["summary"]["final_p10"]
+
+    # Excessive withdrawal causes depletion; tiny withdrawal survives
+    ruin_resp = client.post(
+        "/api/simulate",
+        json={
+            "allocations": [{"ticker": "SPY", "weight": 60}, {"ticker": "IEF", "weight": 40}],
+            "horizon_years": 5,
+            "lookback_years": 3,
+            "initial_capital": 10_000_000,
+            "monthly_contribution": 100_000,
+            "goal_amount": 20_000_000,
+            "base_currency": "KRW",
+            "num_paths": 200,
+            "retirement_years": 25,
+            "monthly_withdrawal": 5_000_000,
+        },
+    )
+    assert ruin_resp.status_code == 200
+    ruin_ret = ruin_resp.json()["retirement"]
+    assert ruin_ret["survival_prob_pct"] < 10.0
+    assert ruin_ret["median_depletion_years"] is not None and ruin_ret["median_depletion_years"] <= 10
+
+    # Exported Markdown & HTML include model comparison table and FIRE retirement section
+    pf = {
+        "name": "다중 시뮬레이션 검증",
+        "description": "",
+        "base_currency": "KRW",
+        "benchmark": "360750",
+        "rebalance_freq": "QUARTERLY",
+        "allocations": [{"ticker": "360750", "weight": 80}, {"ticker": "305080", "weight": 20}],
+    }
+    md_text = client.post("/api/export/markdown", json={"portfolio": pf, "simulation": body}).text
+    html_text = client.post("/api/export/html", json={"portfolio": pf, "simulation": body}).text
+    assert "시뮬레이션 모델별 예측 비교" in md_text and "은퇴 인출(FIRE)" in md_text
+    assert "시뮬레이션 모델별 결과 비교" in html_text and "은퇴 인출(FIRE)" in html_text

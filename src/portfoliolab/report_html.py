@@ -317,8 +317,37 @@ def _simulation_section(sim: SimulationResponse, cur: CurrencyCode, no: int) -> 
         "<th class='num'>중앙값</th><th class='num'>상위 10%</th><th class='num'>실질가치(중앙값)</th></tr></thead>"
         f"<tbody>{yearly}</tbody></table>"
     )
+    comp_html = ""
+    if sim.model_comparisons:
+        comp_rows = "".join(
+            f"<tr><th scope='row'>{_e(mc.short_label)}</th>"
+            f"<td class='num'>{mc.summary.expected_annual_return_pct:+.2f}%</td>"
+            f"<td class='num'>{money(mc.summary.final_p10, cur)}</td>"
+            f"<td class='num'><strong>{money(mc.summary.final_p50, cur)}</strong></td>"
+            f"<td class='num'>{money(mc.summary.final_p90, cur)}</td>"
+            f"<td class='num neg'>-{mc.median_path_mdd_pct:.1f}%</td>"
+            f"<td class='num'><strong>{mc.summary.goal_achievement_prob_pct:.1f}%</strong></td></tr>"
+            for mc in sim.model_comparisons
+        )
+        comp_html = (
+            "<h3>시뮬레이션 모델별 결과 비교</h3>"
+            "<table><thead><tr><th>시뮬레이션 모델</th><th class='num'>유효 연수익률</th><th class='num'>하위 10%</th>"
+            "<th class='num'>중앙값</th><th class='num'>상위 10%</th><th class='num'>경로 중간 MDD</th>"
+            "<th class='num'>목표 달성률</th></tr></thead>"
+            f"<tbody>{comp_rows}</tbody></table>"
+        )
+    ret_html = ""
+    if sim.retirement:
+        ret = sim.retirement
+        ret_html = (
+            f"<h3>은퇴 인출(FIRE) 시뮬레이션 (적립 후 {ret.retirement_years}년)</h3>"
+            f"<p>희망 월 생활비(현재가치) <strong>{money(ret.monthly_withdrawal_real, cur)}/월</strong> 인출 시 "
+            f"자산 비고갈 생존 확률 <strong>{ret.survival_prob_pct:.1f}%</strong> · "
+            f"90% 생존 안전 월 인출 한도 <strong>{money(ret.safe_monthly_withdrawal_90pct, cur)}/월</strong> · "
+            f"은퇴 종료 잔여 중앙값 {money(ret.final_p50, cur)}</p>"
+        )
     return (
-        f"<section><h2>{no}. 미래 예상 시뮬레이션 (향후 {s.horizon_years}년)</h2>{kpis}{chart}{table}"
+        f"<section><h2>{no}. 미래 예상 시뮬레이션 (향후 {s.horizon_years}년)</h2>{kpis}{comp_html}{ret_html}{chart}{table}"
         + (_basis_section(sim, cur) if b else "")
         + "</section>"
     )

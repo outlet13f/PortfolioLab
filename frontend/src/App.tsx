@@ -39,7 +39,7 @@ import { api } from './api';
 import { ClientCliModal, useDialogLightDismiss } from './ClientCliModal';
 import { DiscoverPanel } from './DiscoverPanel';
 import { PresetEvidencePanel } from './PresetEvidence';
-import { SimulationBasisCard } from './SimulationBasis';
+import { SimulationComparePanel } from './SimulationComparePanel';
 import { MoneyInput, formatHumanAmount } from './MoneyInput';
 import type {
   AIDesignResponse,
@@ -61,6 +61,7 @@ import type {
   PresetEvidence,
   RebalanceFreq,
   RebalanceResponse,
+  SimulationModelKey,
   SimulationResponse,
 } from './types';
 
@@ -220,12 +221,17 @@ export default function App() {
   const [rebalanceRes, setRebalanceRes] = useState<RebalanceResponse | null>(null);
   const [rebLoading, setRebLoading] = useState(false);
 
-  // Future Monte Carlo Simulation state
+  // Future Monte Carlo & Multi-Model Simulation state
   const [simTargetKey, setSimTargetKey] = useState<string>('current');
   const [simHorizonYears, setSimHorizonYears] = useState(10);
   const [simContribGrowthPct, setSimContribGrowthPct] = useState(0);
   const [simInflationPct, setSimInflationPct] = useState(2.5);
   const [simGoalAmount, setSimGoalAmount] = useState(300_000_000);
+  const [simPrimaryModel, setSimPrimaryModel] = useState<SimulationModelKey>('GBM');
+  const [simEnableRetirement, setSimEnableRetirement] = useState(false);
+  const [simRetirementYears, setSimRetirementYears] = useState(25);
+  const [simMonthlyWithdrawal, setSimMonthlyWithdrawal] = useState(2_500_000);
+  const [simWithdrawalInflAdj, setSimWithdrawalInflAdj] = useState(true);
   const [simulationRes, setSimulationRes] = useState<SimulationResponse | null>(null);
   const [simLoading, setSimLoading] = useState(false);
   const lastSimulatedSigRef = useRef<string>('');
@@ -416,6 +422,11 @@ export default function App() {
         setSimGoalAmount((prev) =>
           nextCur === 'USD'
             ? Math.max(1000, Math.round(prev / fxRate))
+            : Math.round((prev * fxRate) / 10000) * 10000,
+        );
+        setSimMonthlyWithdrawal((prev) =>
+          nextCur === 'USD'
+            ? Math.max(100, Math.round(prev / fxRate))
             : Math.round((prev * fxRate) / 10000) * 10000,
         );
         return nextCur;
@@ -647,6 +658,17 @@ export default function App() {
 
   const handleOpenReport = async () => {
     try {
+      const activeSimModel = simulationRes?.model_comparisons?.find((m) => m.key === simPrimaryModel);
+      const simForReport =
+        simulationRes && activeSimModel
+          ? {
+              ...simulationRes,
+              primary_model: activeSimModel.key,
+              summary: activeSimModel.summary,
+              yearly_projections: activeSimModel.yearly_projections,
+              retirement: activeSimModel.retirement ?? null,
+            }
+          : simulationRes;
       const payload = {
         portfolio: {
           id: portfolioId,
@@ -659,7 +681,7 @@ export default function App() {
         },
         backtest,
         rebalance: rebalanceRes,
-        simulation: simulationRes,
+        simulation: simForReport,
       };
       const [md, html] = await Promise.all([api.exportMarkdown(payload), api.exportHtml(payload)]);
       setReportMarkdown(md);
@@ -960,9 +982,14 @@ export default function App() {
   );
 
   const executeSimulation = useCallback(
-    async (overrideAllocs?: AllocationItem[], sigToRecord?: string) => {
+    async (
+      overrideAllocs?: AllocationItem[],
+      sigToRecord?: string,
+      overrideRetirementEnabled?: boolean,
+    ) => {
       const targetAllocs = overrideAllocs ?? selectedSimPortfolio.allocations;
       if (targetAllocs.length === 0) return;
+      const retOn = overrideRetirementEnabled ?? simEnableRetirement;
       setSimLoading(true);
       setStatusMsg(null);
       try {
@@ -976,6 +1003,10 @@ export default function App() {
           inflation_pct: simInflationPct,
           goal_amount: simGoalAmount,
           base_currency: baseCurrency,
+          primary_model: simPrimaryModel,
+          retirement_years: retOn ? simRetirementYears : 0,
+          monthly_withdrawal: retOn ? simMonthlyWithdrawal : 0,
+          withdrawal_inflation_adjusted: simWithdrawalInflAdj,
         });
         setSimulationRes(res);
         lastSimulatedSigRef.current = sigToRecord ?? simPortfolioSig;
@@ -996,6 +1027,11 @@ export default function App() {
       simInflationPct,
       simGoalAmount,
       baseCurrency,
+      simPrimaryModel,
+      simEnableRetirement,
+      simRetirementYears,
+      simMonthlyWithdrawal,
+      simWithdrawalInflAdj,
     ],
   );
 
@@ -2739,6 +2775,89 @@ export default function App() {
                   </div>
                 </div>
 
+                <fieldset className="radio-fieldset">
+                  <legend>상세 기준 시뮬레이션 모델 (실행 시 4종 모두 동시 비교)</legend>
+                  <div className="radio-group" style={{ display: 'grid', gridTemplateColumns: '1fr', gap: '0.4rem' }}>
+                    {(
+                      [
+                        ['GBM', '정규분포 몬테카를로 (기본 · 평균회귀 보정)'],
+                        ['BOOTSTRAP', '역사적 블록 부트스트랩 (실제 연속 등락·장기 프록시)'],
+                        ['REGIME_FAT_TAIL', '팻테일 · 위기 국면전환 (블랙스완·하방 위험 반영)'],
+                        ['EARLY_CRASH', '초반 대폭락 스트레스 (투자 직후 위기 순서 리스크)'],
+                      ] as const
+                    ).map(([key, label]) => (
+                      <label key={key} className="radio-item">
+                        <input
+                          type="radio"
+                          name="sim_primary_model"
+                          value={key}
+                          checked={simPrimaryModel === key}
+                          onChange={() => setSimPrimaryModel(key)}
+                        />
+                        {label}
+                      </label>
+                    ))}
+                  </div>
+                </fieldset>
+
+                <fieldset className="radio-fieldset">
+                  <legend>은퇴 후 월 생활비 인출(FIRE) 시뮬레이션</legend>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', marginBlockStart: '0.2rem' }}>
+                    <input
+                      id={`${baseId}-sim-fire-toggle`}
+                      name="sim_enable_retirement"
+                      type="checkbox"
+                      checked={simEnableRetirement}
+                      onChange={(e) => setSimEnableRetirement(e.target.checked)}
+                    />
+                    <label htmlFor={`${baseId}-sim-fire-toggle`} style={{ fontSize: '0.86rem', fontWeight: 600 }}>
+                      적립 종료 후 매월 생활비 인출 시 자산 생존 확률 계산
+                    </label>
+                  </div>
+
+                  {simEnableRetirement && (
+                    <div style={{ marginBlockStart: '0.75rem' }}>
+                      <div className="field">
+                        <label htmlFor={`${baseId}-sim-ret-yrs`}>은퇴 인출 기간 (년)</label>
+                        <input
+                          id={`${baseId}-sim-ret-yrs`}
+                          name="sim_retirement_years"
+                          type="number"
+                          min={5}
+                          max={50}
+                          value={simRetirementYears}
+                          onChange={(e) =>
+                            setSimRetirementYears(Math.max(1, Math.min(50, Number(e.target.value) || 25)))
+                          }
+                        />
+                      </div>
+
+                      <MoneyInput
+                        label="희망 월 생활비 인출액 (현재 물가 기준)"
+                        name="sim_monthly_withdrawal"
+                        currency={baseCurrency}
+                        fxRate={fxRate}
+                        value={simMonthlyWithdrawal}
+                        onChange={setSimMonthlyWithdrawal}
+                        onCurrencyChange={switchWorkspaceCurrency}
+                      />
+
+                      <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
+                        <input
+                          id={`${baseId}-sim-fire-infl`}
+                          name="sim_withdrawal_inflation_adjusted"
+                          type="checkbox"
+                          checked={simWithdrawalInflAdj}
+                          onChange={(e) => setSimWithdrawalInflAdj(e.target.checked)}
+                        />
+                        <label htmlFor={`${baseId}-sim-fire-infl`} style={{ fontSize: '0.82rem' }}>
+                          매년 물가상승률({simInflationPct}%)만큼 인출액 증액 (실질 구매력 유지)
+                        </label>
+                      </div>
+                    </div>
+                  )}
+                </fieldset>
+
                 <div
                   style={{
                     background: 'var(--surface-muted)',
@@ -2749,220 +2868,29 @@ export default function App() {
                     marginBlockEnd: '0.9rem',
                   }}
                 >
-                  선택한 <strong>{selectedSimPortfolio.name}</strong>의 최근 {lookbackYears}년 실제 일간 수익률·변동성 분포({baseCurrency} 환산)를 바탕으로 <strong>1,000개의 몬테카를로 미래 경로</strong>를 시뮬레이션합니다.
+                  선택한 <strong>{selectedSimPortfolio.name}</strong>에 대해 정규분포·블록 부트스트랩·팻테일 국면전환·초반 폭락{' '}
+                  <strong>4종 시뮬레이션(각 1,000경로)</strong>을 동시 실행해 비교합니다.
                 </div>
 
                 <button type="submit" className="btn btn-primary" style={{ inlineSize: '100%' }} disabled={simLoading}>
                   <TrendingUp size={16} />
-                  {simLoading ? '1,000회 확률 경로 계산 중...' : '몬테카를로 미래 시뮬레이션 실행'}
+                  {simLoading ? '4종 시뮬레이션 × 1,000회 경로 계산 중...' : '다중 모델 미래 시뮬레이션 비교 실행'}
                 </button>
               </form>
             </section>
 
             <section>
               {simulationRes && (
-                <>
-                  <div className="kpi-grid">
-                    <div className="kpi-card">
-                      <div className="kpi-label">{simulationRes.summary.horizon_years}년 후 기대 자산 (중앙값 P50)</div>
-                      <div className="kpi-val text-pos">
-                        {formatHumanAmount(simulationRes.summary.final_p50, simulationRes.base_currency)}
-                      </div>
-                      <div className="kpi-sub">
-                        물가반영 실질가치 ≈ {formatHumanAmount(simulationRes.summary.real_final_p50, simulationRes.base_currency)}
-                      </div>
-                    </div>
-
-                    <div className="kpi-card">
-                      <div className="kpi-label">총 투입 원금 대비 수익</div>
-                      <div className="kpi-val">
-                        {simulationRes.summary.total_invested > 0
-                          ? `${(simulationRes.summary.final_p50 / simulationRes.summary.total_invested).toFixed(2)}배`
-                          : '-'}
-                      </div>
-                      <div className="kpi-sub">
-                        누적 원금 {formatHumanAmount(simulationRes.summary.total_invested, simulationRes.base_currency)}
-                      </div>
-                    </div>
-
-                    <div className="kpi-card">
-                      <div className="kpi-label">보수적(하위 10%) ~ 낙관적(상위 10%)</div>
-                      <div className="kpi-val" style={{ fontSize: '1.05rem' }}>
-                        {formatHumanAmount(simulationRes.summary.final_p10, simulationRes.base_currency)} ~{' '}
-                        {formatHumanAmount(simulationRes.summary.final_p90, simulationRes.base_currency)}
-                      </div>
-                      <div className="kpi-sub">
-                        추정 연복리 {simulationRes.summary.expected_annual_return_pct.toFixed(2)}% · 변동성{' '}
-                        {simulationRes.summary.expected_volatility_pct.toFixed(2)}%
-                      </div>
-                    </div>
-
-                    <div className="kpi-card">
-                      <div className="kpi-label">
-                        목표({formatHumanAmount(simulationRes.summary.goal_amount, simulationRes.base_currency)}) 달성 확률
-                      </div>
-                      <div
-                        className={`kpi-val ${
-                          simulationRes.summary.goal_achievement_prob_pct >= 50 ? 'text-pos' : ''
-                        }`}
-                      >
-                        {simulationRes.summary.goal_achievement_prob_pct.toFixed(1)}%
-                      </div>
-                      <div className="kpi-sub">
-                        {simulationRes.summary.expected_goal_year !== null &&
-                        simulationRes.summary.expected_goal_year !== undefined
-                          ? `기대 시나리오 기준 ${simulationRes.summary.expected_goal_year}년차 도달`
-                          : `${simulationRes.summary.horizon_years}년 내 중앙값 미도달`}
-                      </div>
-                    </div>
-
-                    <div className="kpi-card">
-                      <div className="kpi-label">예상 월 평균 배당금 (세전)</div>
-                      <div className="kpi-val text-pos">
-                        {formatHumanAmount(simulationRes.summary.est_monthly_dividend_p50, simulationRes.base_currency)}/월
-                      </div>
-                      <div className="kpi-sub">
-                        포트폴리오 배당률 ≈ {simulationRes.summary.est_dividend_yield_pct.toFixed(2)}% 기준
-                      </div>
-                    </div>
-
-                    <div className="kpi-card">
-                      <div className="kpi-label">4% 룰 은퇴 시 월 인출 가능액</div>
-                      <div className="kpi-val">
-                        {formatHumanAmount(
-                          simulationRes.summary.est_safe_withdrawal_monthly_p50,
-                          simulationRes.base_currency,
-                        )}
-                        /월
-                      </div>
-                      <div className="kpi-sub">기대 최종 자산의 연 4% 안전 인출 기준</div>
-                    </div>
-                  </div>
-
-                  <SimulationBasisCard res={simulationRes} />
-
-                  <div className="card" style={{ marginBlockEnd: '1.15rem' }}>
-                    <h3 className="card-title">
-                      <span>{selectedSimPortfolio.name} — 연차별 예상 자산 성장 분포</span>
-                      <span className="badge">몬테카를로 1,000회</span>
-                    </h3>
-                    <div style={{ blockSize: 380 }}>
-                      <ResponsiveContainer width="100%" height="100%">
-                        <AreaChart data={simulationRes.yearly_projections}>
-                          <CartesianGrid strokeDasharray="3 3" stroke="#e2e8f0" />
-                          <XAxis dataKey="year" tickFormatter={(v: number) => `${v}년`} fontSize={12} />
-                          <YAxis
-                            fontSize={12}
-                            width={88}
-                            tickFormatter={(v: number) => formatHumanAmount(v, simulationRes.base_currency)}
-                          />
-                          <Tooltip
-                            formatter={(val: number, name: string) => [
-                              `${formatHumanAmount(val, simulationRes.base_currency)} (${formatMoney(val, simulationRes.base_currency)})`,
-                              name,
-                            ]}
-                            labelFormatter={(yr: number) => `${yr}년차`}
-                          />
-                          <Legend />
-                          {simulationRes.summary.goal_amount > 0 && (
-                            <ReferenceLine
-                              y={simulationRes.summary.goal_amount}
-                              stroke="#b45309"
-                              strokeDasharray="6 4"
-                              label={{
-                                value: `목표 ${formatHumanAmount(simulationRes.summary.goal_amount, simulationRes.base_currency)}`,
-                                position: 'insideTopRight',
-                                fill: '#b45309',
-                                fontSize: 12,
-                              }}
-                            />
-                          )}
-                          <Area
-                            type="monotone"
-                            dataKey="p90"
-                            name="낙관적 상위 10% (P90)"
-                            stroke="#10b981"
-                            fill="#ecfdf5"
-                            strokeWidth={1.6}
-                          />
-                          <Area
-                            type="monotone"
-                            dataKey="p50"
-                            name="기대 중앙값 (P50)"
-                            stroke="#1d4ed8"
-                            fill="#dbeafe"
-                            strokeWidth={2.6}
-                          />
-                          <Area
-                            type="monotone"
-                            dataKey="p10"
-                            name="보수적 하위 10% (P10)"
-                            stroke="#64748b"
-                            fill="#f1f5f9"
-                            strokeWidth={1.6}
-                          />
-                          <Area
-                            type="monotone"
-                            dataKey="invested"
-                            name="누적 투입 원금"
-                            stroke="#334155"
-                            fill="transparent"
-                            strokeDasharray="5 4"
-                            strokeWidth={2}
-                          />
-                        </AreaChart>
-                      </ResponsiveContainer>
-                    </div>
-                  </div>
-
-                  <div className="card">
-                    <div tabIndex={0} role="region" aria-labelledby={`${baseId}-sim-table-cap`} className="table-wrapper">
-                      <table
-                        className="data-table"
-                        style={
-                          {
-                            '--label-2': '"누적 원금"',
-                            '--label-3': '"보수적 (하위 10%)"',
-                            '--label-4': '"기대 자산 (중앙값)"',
-                            '--label-5': '"낙관적 (상위 10%)"',
-                            '--label-6': '"물가반영 실질가치"',
-                            '--label-7': '"예상 월 배당금"',
-                          } as React.CSSProperties
-                        }
-                      >
-                        <caption id={`${baseId}-sim-table-cap`}>연차별 예상 자산 및 월 배당 현금흐름 상세표</caption>
-                        <thead>
-                          <tr>
-                            <th scope="col">시점</th>
-                            <th scope="col" className="num">누적 원금</th>
-                            <th scope="col" className="num">보수적 (P10)</th>
-                            <th scope="col" className="num">기대 중앙값 (P50)</th>
-                            <th scope="col" className="num">낙관적 (P90)</th>
-                            <th scope="col" className="num">실질가치 (P50)</th>
-                            <th scope="col" className="num">예상 월 배당</th>
-                          </tr>
-                        </thead>
-                        <tbody>
-                          {simulationRes.yearly_projections.map((pt) => (
-                            <tr key={pt.year}>
-                              <th scope="row">{pt.year === 0 ? '현재 (0년)' : `${pt.year}년 후`}</th>
-                              <td className="num">{formatHumanAmount(pt.invested, simulationRes.base_currency)}</td>
-                              <td className="num">{formatHumanAmount(pt.p10, simulationRes.base_currency)}</td>
-                              <td className="num text-pos">
-                                <strong>{formatHumanAmount(pt.p50, simulationRes.base_currency)}</strong>
-                              </td>
-                              <td className="num">{formatHumanAmount(pt.p90, simulationRes.base_currency)}</td>
-                              <td className="num">{formatHumanAmount(pt.real_p50, simulationRes.base_currency)}</td>
-                              <td className="num">
-                                {formatHumanAmount(pt.est_monthly_dividend_p50, simulationRes.base_currency)}/월
-                              </td>
-                            </tr>
-                          ))}
-                        </tbody>
-                      </table>
-                    </div>
-                  </div>
-                </>
+                <SimulationComparePanel
+                  portfolioName={selectedSimPortfolio.name}
+                  res={simulationRes}
+                  activeModelKey={simPrimaryModel}
+                  onSelectModel={setSimPrimaryModel}
+                  onQuickEnableRetirement={() => {
+                    setSimEnableRetirement(true);
+                    void executeSimulation(undefined, undefined, true);
+                  }}
+                />
               )}
             </section>
           </div>

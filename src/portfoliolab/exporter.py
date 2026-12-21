@@ -102,6 +102,39 @@ def render_portfolio_markdown(
                 f"- **목표 자산({cur_sym}{s.goal_amount:,.0f}) 달성 확률**: **{s.goal_achievement_prob_pct:.1f}%** ({goal_yr})",
             ]
         )
+        if simulation.model_comparisons:
+            lines.extend(
+                [
+                    "",
+                    "### 시뮬레이션 모델별 예측 비교",
+                    "",
+                    "| 시뮬레이션 모델 | 유효 연수익률 | 하위 10%(P10) | 기대 중앙값(P50) | 상위 10%(P90) | 경로 중간 MDD | 목표 달성률 |",
+                    "| :--- | ---: | ---: | ---: | ---: | ---: | ---: |",
+                ]
+            )
+            for mc in simulation.model_comparisons:
+                ms = mc.summary
+                lines.append(
+                    f"| **{mc.short_label}** | {ms.expected_annual_return_pct:+.2f}% | "
+                    f"{cur_sym}{ms.final_p10:,.0f} | **{cur_sym}{ms.final_p50:,.0f}** | "
+                    f"{cur_sym}{ms.final_p90:,.0f} | -{mc.median_path_mdd_pct:.1f}% | "
+                    f"**{ms.goal_achievement_prob_pct:.1f}%** |"
+                )
+        if simulation.retirement:
+            ret = simulation.retirement
+            lines.extend(
+                [
+                    "",
+                    f"### 은퇴 인출(FIRE) 시뮬레이션 (적립 후 {ret.retirement_years}년 인출)",
+                    "",
+                    f"- **희망 월 인출액 (현재가치)**: {cur_sym}{ret.monthly_withdrawal_real:,.0f}/월 "
+                    f"(은퇴 첫해 명목 {cur_sym}{ret.first_year_monthly_withdrawal_nominal:,.0f}/월)",
+                    f"- **자산 비고갈 생존 확률**: **{ret.survival_prob_pct:.1f}%** "
+                    f"(90% 생존 기준 안전 월 인출 한도: **{cur_sym}{ret.safe_monthly_withdrawal_90pct:,.0f}/월**)",
+                    f"- **은퇴 종료 시 잔여 자산 (중앙값)**: {cur_sym}{ret.final_p50:,.0f} "
+                    f"(실질가치 {cur_sym}{ret.real_final_p50:,.0f})",
+                ]
+            )
         b = simulation.basis
         if b:
             lines.extend(["", "### 판단 근거", ""])

@@ -18,13 +18,17 @@ from portfoliolab.models import (
     CurrencyCode,
     OptimizeRequest,
     RebalanceFreq,
+    RetirementSimulationResult,
+    RetirementYearPoint,
     SimulationBasis,
+    SimulationModelResult,
     SimulationRequest,
     SimulationResponse,
     SimulationScenario,
     SimulationSummary,
     SimulationYearPoint,
 )
+from portfoliolab.proxies import PROXIES, ProxyMarket
 
 TRADING_DAYS_PER_YEAR = 252
 RISK_FREE_RATE = 0.03
@@ -61,7 +65,9 @@ class QuantEngine:
         base_currency: CurrencyCode,
         start_date: str,
         end_date: str | None,
+        market_view: MarketDataService | ProxyMarket | None = None,
     ) -> tuple[pd.DataFrame, float, list[str]]:
+        mkt = market_view or self.market
         warnings: list[str] = []
         raw_series: dict[str, pd.Series] = {}
         currencies: dict[str, CurrencyCode] = {}
@@ -69,7 +75,7 @@ class QuantEngine:
         for tk in tickers:
             norm = normalize_ticker(tk)
             info = infer_instrument(norm)
-            s = self.market.get_price_series(norm, start_date=start_date, end_date=end_date)
+            s = mkt.get_price_series(norm, start_date=start_date, end_date=end_date)
             if s.empty:
                 raise ValueError(f"종목 '{norm}'의 지정 구간 시세가 비어 있습니다.")
             raw_series[norm] = s
@@ -91,7 +97,7 @@ class QuantEngine:
         if len(df) < 20:
             raise ValueError("선택한 종목들의 공통 거래일 데이터가 20일 미만이어서 백테스트할 수 없습니다.")
 
-        fx_series = self.market.get_usdkrw_series(
+        fx_series = mkt.get_usdkrw_series(
             start_date=df.index[0].strftime("%Y-%m-%d"),
             end_date=df.index[-1].strftime("%Y-%m-%d"),
         )
@@ -588,14 +594,348 @@ class QuantEngine:
         n_years = req.horizon_years
         n_months = n_years * 12
         n_paths = req.num_paths
+        n_ret_months = req.retirement_years * 12
 
         dt_m = 1.0 / 12.0
         mu_m = shrunk_log_mu_ann * dt_m
         sigma_m = sigma_ann * np.sqrt(dt_m)
 
-        rng = np.random.default_rng(SIM_SEED)
-        shocks = rng.normal(loc=mu_m, scale=sigma_m, size=(n_paths, n_months))
-        growth_factors = np.exp(shocks)
+        # 1) Model 1: GBM (Normal Monte Carlo with equilibrium shrinkage) — exact seed compatibility
+        rng_gbm = np.random.default_rng(SIM_SEED)
+        gbm_acc_shocks = rng_gbm.normal(loc=mu_m, scale=sigma_m, size=(n_paths, n_months))
+        gbm_ret_shocks = (
+            np.random.default_rng(SIM_SEED + 1001).normal(loc=mu_m, scale=sigma_m, size=(n_paths, n_ret_months))
+            if n_ret_months > 0
+            else None
+        )
+        measured_years = max((prices.index[-1] - prices.index[0]).days / 365.25, 1.0 / TRADING_DAYS_PER_YEAR)
+        gbm_res = self._evaluate_simulation_model(
+            req=req,
+            key="GBM",
+            label="정규분포 몬테카를로 (평균회귀 보정)",
+            short_label="정규분포 (기본)",
+            methodology="과거 수익률을 장기 균형(7%) 쪽으로 25% 보정한 뒤, 매월 독립적인 정규분포에서 수익률을 추출합니다.",
+            data_note=f"실측 {measured_years:.1f}년 일별 시세 기반 (연 기대수익률 {expected_cagr_pct:.2f}%)",
+            growth_acc=np.exp(gbm_acc_shocks),
+            growth_ret=np.exp(gbm_ret_shocks) if gbm_ret_shocks is not None else None,
+            reported_cagr_pct=float(expected_cagr_pct),
+            reported_vol_pct=float(sigma_ann * 100.0),
+            est_div_pct=float(est_div_pct),
+        )
+
+        # 2) Model 2: Historical Moving-Block Bootstrap (with proxy-extended history when available)
+        boot_daily_log, boot_years, boot_used_proxies = self._prepare_bootstrap_daily_log(
+            tickers=tickers,
+            weights=weights,
+            base_currency=req.base_currency,
+            lookback_years=req.lookback_years,
+            end_dt=end_dt,
+            fallback_prices=prices,
+            fallback_daily_log=port_daily_log,
+        )
+        boot_acc_shocks, boot_ret_shocks, boot_ann_cagr, boot_ann_vol, block_months = self._sample_block_bootstrap(
+            daily_log=boot_daily_log,
+            n_paths=n_paths,
+            n_months=n_months,
+            n_ret_months=n_ret_months,
+        )
+        proxy_tag = f"실측+프록시 연장 {boot_years:.1f}년" if boot_used_proxies else f"실측 {boot_years:.1f}년"
+        boot_res = self._evaluate_simulation_model(
+            req=req,
+            key="BOOTSTRAP",
+            label="역사적 블록 부트스트랩 (실제 장세 복원추출)",
+            short_label="블록 부트스트랩",
+            methodology=f"정규분포 가정 없이 과거 실제 수익률을 {block_months}개월 연속 묶음으로 복원추출해 연속 하락·급반등 군집을 보존합니다.",
+            data_note=f"{proxy_tag} 시세 ({block_months}개월 블록 · 표본 연복리 {boot_ann_cagr:+.2f}%)",
+            growth_acc=np.exp(boot_acc_shocks),
+            growth_ret=np.exp(boot_ret_shocks) if boot_ret_shocks is not None else None,
+            reported_cagr_pct=boot_ann_cagr,
+            reported_vol_pct=boot_ann_vol,
+            est_div_pct=float(est_div_pct),
+        )
+
+        # 3) Model 3: Fat-Tail & 2-State Regime-Switching (Calm <-> Crisis Markov + Student-t)
+        reg_acc_shocks, reg_ret_shocks, reg_cagr_pct, reg_vol_pct = self._sample_regime_fat_tail(
+            shrunk_log_mu_ann=shrunk_log_mu_ann,
+            sigma_ann=sigma_ann,
+            n_paths=n_paths,
+            n_months=n_months,
+            n_ret_months=n_ret_months,
+        )
+        regime_res = self._evaluate_simulation_model(
+            req=req,
+            key="REGIME_FAT_TAIL",
+            label="팻테일 · 위기 국면전환 (Regime-Switching)",
+            short_label="팻테일·국면전환",
+            methodology="평상시와 위기 장세(변동성 1.9배·하락 압력) 간 마르코프 국면전환과 두꺼운 꼬리(Student-t) 분포로 블랙스완 위험을 반영합니다.",
+            data_note=f"위기 국면 비중 약 14% · Student-t(df=5) 꼬리 분포 (유효 연복리 {reg_cagr_pct:+.2f}%)",
+            growth_acc=np.exp(reg_acc_shocks),
+            growth_ret=np.exp(reg_ret_shocks) if reg_ret_shocks is not None else None,
+            reported_cagr_pct=reg_cagr_pct,
+            reported_vol_pct=reg_vol_pct,
+            est_div_pct=float(est_div_pct),
+        )
+
+        # 4) Model 4: Sequence-of-Returns Early Crash Stress Test (Year-1 severe bear market shock)
+        hist_twr = np.concatenate([[1.0], np.cumprod(1.0 + port_daily_simple)])
+        hist_mdd_pct = abs(float(np.min(self._drawdown_pct(hist_twr))))
+        crash_acc_shocks, crash_ret_shocks, crash_shock_pct, crash_months_used = self._sample_early_crash_stress(
+            alloc_list=alloc_list,
+            weights=weights,
+            hist_mdd_pct=hist_mdd_pct,
+            shrunk_log_mu_ann=shrunk_log_mu_ann,
+            sigma_ann=sigma_ann,
+            n_paths=n_paths,
+            n_months=n_months,
+            n_ret_months=n_ret_months,
+        )
+        crash_eff_cagr = (
+            math.exp(
+                (
+                    math.log1p(crash_shock_pct / 100.0)
+                    + shrunk_log_mu_ann * max(0.0, (n_months - crash_months_used) / 12.0)
+                )
+                / max(1, n_years)
+            )
+            - 1.0
+        ) * 100.0
+        crash_res = self._evaluate_simulation_model(
+            req=req,
+            key="EARLY_CRASH",
+            label="초반 대폭락 스트레스 (순서 리스크 검증)",
+            short_label="초반 폭락 스트레스",
+            methodology=f"투자 시작 직후 첫 {crash_months_used}개월 동안 자산군별 금융위기급 충격({crash_shock_pct:+.1f}%)을 먼저 맞은 뒤 적립·회복하는 경로를 검증합니다.",
+            data_note=f"초기 {crash_months_used}개월 {crash_shock_pct:+.1f}% 충격 후 회복 가정 (기간 유효 연복리 {crash_eff_cagr:+.2f}%)",
+            growth_acc=np.exp(crash_acc_shocks),
+            growth_ret=np.exp(crash_ret_shocks) if crash_ret_shocks is not None else None,
+            reported_cagr_pct=crash_eff_cagr,
+            reported_vol_pct=float(sigma_ann * 100.0),
+            est_div_pct=float(est_div_pct),
+        )
+
+        comparisons: list[SimulationModelResult] = [gbm_res, boot_res, regime_res, crash_res]
+        chosen = next((m for m in comparisons if m.key == req.primary_model), gbm_res)
+
+        basis = self._simulation_basis(
+            req=req,
+            dates=prices.index,
+            port_daily_simple=port_daily_simple,
+            hist_mu_ann=hist_mu_ann,
+            mu_ann=shrunk_log_mu_ann,
+            sigma_ann=sigma_ann,
+            base_p50=float(gbm_res.summary.final_p50),
+            base_goal_prob=float(gbm_res.summary.goal_achievement_prob_pct),
+        )
+
+        return SimulationResponse(
+            base_currency=req.base_currency,
+            fx_rate_used=latest_fx,
+            primary_model=chosen.key,
+            summary=chosen.summary,
+            yearly_projections=chosen.yearly_projections,
+            warnings=warnings,
+            basis=basis,
+            model_comparisons=comparisons,
+            retirement=chosen.retirement,
+        )
+
+    def _prepare_bootstrap_daily_log(
+        self,
+        tickers: list[str],
+        weights: np.ndarray,
+        base_currency: CurrencyCode,
+        lookback_years: int,
+        end_dt: str,
+        fallback_prices: pd.DataFrame,
+        fallback_daily_log: np.ndarray,
+    ) -> tuple[np.ndarray, float, bool]:
+        measured_days = (fallback_prices.index[-1] - fallback_prices.index[0]).days
+        measured_years = max(measured_days / 365.25, 1.0 / TRADING_DAYS_PER_YEAR)
+        ext_years_target = max(lookback_years, 15)
+        ext_start_dt = (datetime.strptime(end_dt, "%Y-%m-%d") - timedelta(days=int(ext_years_target * 365.25 + 10))).strftime(
+            "%Y-%m-%d"
+        )
+        use_proxy = any(tk in PROXIES for tk in tickers)
+        try:
+            proxy_mkt = ProxyMarket(self.market) if use_proxy else None
+            ext_prices, _, _ = self._build_aligned_prices(
+                tickers,
+                base_currency,
+                ext_start_dt,
+                end_dt,
+                market_view=proxy_mkt,
+            )
+            ext_days = (ext_prices.index[-1] - ext_prices.index[0]).days
+            if ext_days > measured_days + 90:
+                ext_simple = ext_prices[tickers].pct_change().dropna().to_numpy(dtype=float) @ weights
+                ext_log = np.log1p(np.clip(ext_simple, -0.95, None))
+                used_proxy_flag = bool(proxy_mkt and proxy_mkt.used)
+                return ext_log, max(ext_days / 365.25, 1.0 / TRADING_DAYS_PER_YEAR), used_proxy_flag
+        except Exception:
+            pass
+        return fallback_daily_log, measured_years, False
+
+    @staticmethod
+    def _sample_block_bootstrap(
+        daily_log: np.ndarray,
+        n_paths: int,
+        n_months: int,
+        n_ret_months: int,
+    ) -> tuple[np.ndarray, np.ndarray | None, float, float, int]:
+        n_days = len(daily_log)
+        n_buckets = n_days // 21
+        if n_buckets >= 4:
+            monthly_pool = daily_log[: n_buckets * 21].reshape(n_buckets, 21).sum(axis=1)
+            block_len = min(3, n_buckets)
+        elif n_days >= 21:
+            # Overlapping 21-day windows for short histories (< 4 months)
+            monthly_pool = np.convolve(daily_log, np.ones(21), mode="valid")
+            block_len = 1
+        else:
+            monthly_pool = daily_log * 21.0
+            block_len = 1
+
+        pool_len = len(monthly_pool)
+        rng = np.random.default_rng(SIM_SEED + 101)
+        total_months = n_months + n_ret_months
+        n_blocks_needed = math.ceil(total_months / block_len)
+        starts = rng.integers(0, pool_len, size=(n_paths, n_blocks_needed))
+        offsets = np.arange(block_len, dtype=int)[None, None, :]
+        idx = (starts[:, :, None] + offsets) % pool_len
+        sampled = monthly_pool[idx].reshape(n_paths, n_blocks_needed * block_len)[:, :total_months]
+
+        ann_cagr = (math.exp(float(np.mean(monthly_pool)) * 12.0) - 1.0) * 100.0
+        ann_vol = (float(np.std(monthly_pool, ddof=1) * math.sqrt(12.0)) * 100.0) if pool_len > 1 else 0.0
+        acc = sampled[:, :n_months]
+        ret = sampled[:, n_months:] if n_ret_months > 0 else None
+        return acc, ret, round(ann_cagr, 2), round(ann_vol, 2), block_len
+
+    @staticmethod
+    def _sample_regime_fat_tail(
+        shrunk_log_mu_ann: float,
+        sigma_ann: float,
+        n_paths: int,
+        n_months: int,
+        n_ret_months: int,
+    ) -> tuple[np.ndarray, np.ndarray | None, float, float]:
+        total_months = n_months + n_ret_months
+        rng = np.random.default_rng(SIM_SEED + 202)
+
+        p01 = 0.035  # Calm -> Crisis monthly transition
+        p10 = 0.22   # Crisis -> Calm monthly transition (avg ~4.5-month crisis cluster)
+        pi1 = p01 / (p01 + p10)
+        pi0 = 1.0 - pi1
+
+        states = np.zeros((n_paths, total_months), dtype=np.int8)
+        u = rng.random((n_paths, total_months))
+        states[:, 0] = (u[:, 0] < pi1).astype(np.int8)
+        for m in range(1, total_months):
+            prev = states[:, m - 1]
+            to_crisis = (prev == 0) & (u[:, m] < p01)
+            stay_crisis = (prev == 1) & (u[:, m] >= p10)
+            states[:, m] = (to_crisis | stay_crisis).astype(np.int8)
+
+        sigma_m = sigma_ann * math.sqrt(1.0 / 12.0)
+        sigma_0 = 0.80 * sigma_m
+        sigma_1 = 1.90 * sigma_m
+
+        # Moderate fat-tail risk drag proportional to portfolio volatility
+        eff_ann_log_mu = shrunk_log_mu_ann - 0.10 * sigma_ann
+        target_mu_m = eff_ann_log_mu / 12.0
+        mu_1 = -1.10 * sigma_m
+        mu_0 = (target_mu_m - pi1 * mu_1) / pi0
+
+        # Unit-variance Student-t(df=5) fat-tail innovations
+        df_t = 5.0
+        std_t = rng.standard_t(df=df_t, size=(n_paths, total_months)) * math.sqrt((df_t - 2.0) / df_t)
+        shocks = np.where(states == 1, mu_1 + sigma_1 * std_t, mu_0 + sigma_0 * std_t)
+        shocks = np.clip(shocks, -0.75, 0.75)
+
+        eff_cagr_pct = (math.exp(eff_ann_log_mu) - 1.0) * 100.0
+        eff_vol_pct = float(np.std(shocks) * math.sqrt(12.0) * 100.0)
+        acc = shocks[:, :n_months]
+        ret = shocks[:, n_months:] if n_ret_months > 0 else None
+        return acc, ret, round(eff_cagr_pct, 2), round(eff_vol_pct, 2)
+
+    @staticmethod
+    def _sample_early_crash_stress(
+        alloc_list: list[AllocationItem],
+        weights: np.ndarray,
+        hist_mdd_pct: float,
+        shrunk_log_mu_ann: float,
+        sigma_ann: float,
+        n_paths: int,
+        n_months: int,
+        n_ret_months: int,
+    ) -> tuple[np.ndarray, np.ndarray | None, float, int]:
+        asset_crash_map = {
+            "US_EQUITY": -0.38,
+            "KR_EQUITY": -0.38,
+            "GLOBAL_EQUITY": -0.38,
+            "REIT": -0.32,
+            "BOND": -0.08,
+            "GOLD_COMMODITY": 0.03,
+            "CASH_SHORT": 0.02,
+        }
+        weighted_shock = sum(
+            float(weights[i]) * asset_crash_map.get(a.asset_class, -0.25) for i, a in enumerate(alloc_list)
+        )
+        # Calibrate severe initial bear-market drawdown to portfolio's asset mix & historical MDD
+        crash_mag = min(0.55, max(abs(min(weighted_shock, -0.03)), (hist_mdd_pct / 100.0) * 1.05))
+        target_crash_simple = -crash_mag
+
+        crash_months = min(9, n_months)
+        crash_log_total = math.log1p(target_crash_simple)
+        crash_mu_m = crash_log_total / max(1, crash_months)
+
+        total_months = n_months + n_ret_months
+        rng = np.random.default_rng(SIM_SEED + 303)
+        sigma_m = sigma_ann * math.sqrt(1.0 / 12.0)
+        df_t = 6.0
+        std_t = rng.standard_t(df=df_t, size=(n_paths, total_months)) * math.sqrt((df_t - 2.0) / df_t)
+
+        normal_mu_m = shrunk_log_mu_ann / 12.0
+        shocks = normal_mu_m + sigma_m * std_t
+        shocks[:, :crash_months] = crash_mu_m + (0.85 * sigma_m) * std_t[:, :crash_months]
+
+        # If retirement phase is enabled, also test sequence-of-returns stress in the 1st year of retirement
+        if n_ret_months > 0:
+            ret_crash_months = min(6, n_ret_months)
+            ret_crash_mu = (crash_log_total * 0.65) / max(1, ret_crash_months)
+            shocks[:, n_months : n_months + ret_crash_months] = (
+                ret_crash_mu + (0.85 * sigma_m) * std_t[:, n_months : n_months + ret_crash_months]
+            )
+
+        shocks = np.clip(shocks, -0.75, 0.75)
+        acc = shocks[:, :n_months]
+        ret = shocks[:, n_months:] if n_ret_months > 0 else None
+        return acc, ret, round(target_crash_simple * 100.0, 1), crash_months
+
+    def _evaluate_simulation_model(
+        self,
+        req: SimulationRequest,
+        key: str,
+        label: str,
+        short_label: str,
+        methodology: str,
+        data_note: str,
+        growth_acc: np.ndarray,
+        growth_ret: np.ndarray | None,
+        reported_cagr_pct: float,
+        reported_vol_pct: float,
+        est_div_pct: float,
+    ) -> SimulationModelResult:
+        n_paths, n_months = growth_acc.shape
+        n_years = req.horizon_years
+
+        # Path-level TWR maximum drawdown distribution
+        twr_paths = np.empty((n_paths, n_months + 1), dtype=float)
+        twr_paths[:, 0] = 1.0
+        np.cumprod(growth_acc, axis=1, out=twr_paths[:, 1:])
+        peaks = np.maximum.accumulate(twr_paths, axis=1)
+        dd_paths = np.max((peaks - twr_paths) / np.maximum(peaks, 1e-12), axis=1) * 100.0
+        median_path_mdd = round(float(np.median(dd_paths)), 2)
+        p90_path_mdd = round(float(np.percentile(dd_paths, 90)), 2)
 
         vals = np.full(n_paths, float(req.initial_capital), dtype=float)
         invested_cum = float(req.initial_capital)
@@ -621,7 +961,7 @@ class QuantEngine:
         for m in range(n_months):
             yr_idx = m // 12
             monthly_add = float(req.monthly_contribution) * ((1.0 + contrib_growth) ** yr_idx)
-            vals = vals * growth_factors[:, m] + monthly_add
+            vals = vals * growth_acc[:, m] + monthly_add
             invested_cum += monthly_add
 
             if (m + 1) % 12 == 0:
@@ -653,8 +993,8 @@ class QuantEngine:
         summary = SimulationSummary(
             horizon_years=n_years,
             num_paths=n_paths,
-            expected_annual_return_pct=round(float(expected_cagr_pct), 2),
-            expected_volatility_pct=round(float(sigma_ann * 100.0), 2),
+            expected_annual_return_pct=round(float(reported_cagr_pct), 2),
+            expected_volatility_pct=round(float(reported_vol_pct), 2),
             est_dividend_yield_pct=round(float(est_div_pct), 2),
             total_invested=last_pt.invested,
             final_p10=last_pt.p10,
@@ -668,24 +1008,151 @@ class QuantEngine:
             expected_goal_year=expected_goal_year,
         )
 
-        basis = self._simulation_basis(
-            req=req,
-            dates=prices.index,
-            port_daily_simple=port_daily_simple,
-            hist_mu_ann=hist_mu_ann,
-            mu_ann=shrunk_log_mu_ann,
-            sigma_ann=sigma_ann,
-            base_p50=float(last_pt.p50),
-            base_goal_prob=goal_prob,
+        retirement_res: RetirementSimulationResult | None = None
+        if req.retirement_years > 0 and growth_ret is not None:
+            retirement_res = self._evaluate_retirement_phase(
+                start_vals=vals,
+                growth_ret=growth_ret,
+                horizon_years=n_years,
+                retirement_years=req.retirement_years,
+                monthly_w_real=float(req.monthly_withdrawal),
+                infl_rate=infl_rate,
+                adjust_infl=req.withdrawal_inflation_adjusted,
+            )
+
+        return SimulationModelResult(
+            key=key,  # type: ignore[arg-type]
+            label=label,
+            short_label=short_label,
+            methodology=methodology,
+            data_note=data_note,
+            summary=summary,
+            median_path_mdd_pct=median_path_mdd,
+            p90_path_mdd_pct=p90_path_mdd,
+            yearly_projections=yearly_points,
+            retirement=retirement_res,
         )
 
-        return SimulationResponse(
-            base_currency=req.base_currency,
-            fx_rate_used=latest_fx,
-            summary=summary,
-            yearly_projections=yearly_points,
-            warnings=warnings,
-            basis=basis,
+    @staticmethod
+    def _survival_rate_for_withdrawal(
+        start_vals: np.ndarray,
+        growth_ret: np.ndarray,
+        monthly_w_real: float,
+        horizon_years: int,
+        infl_rate: float,
+        adjust_infl: bool,
+    ) -> float:
+        vals = start_vals.copy()
+        n_ret_months = growth_ret.shape[1]
+        for rm in range(n_ret_months):
+            tot_yr = horizon_years + (rm // 12)
+            w_nom = monthly_w_real * ((1.0 + infl_rate) ** tot_yr) if adjust_infl else monthly_w_real
+            vals = np.where(vals > 0.0, np.maximum(0.0, vals * growth_ret[:, rm] - w_nom), 0.0)
+        return float(np.mean(vals > 0.0) * 100.0)
+
+    @classmethod
+    def _evaluate_retirement_phase(
+        cls,
+        start_vals: np.ndarray,
+        growth_ret: np.ndarray,
+        horizon_years: int,
+        retirement_years: int,
+        monthly_w_real: float,
+        infl_rate: float,
+        adjust_infl: bool,
+    ) -> RetirementSimulationResult:
+        n_paths, n_ret_months = growth_ret.shape
+        vals = start_vals.copy()
+        depleted_month = np.full(n_paths, -1, dtype=int)
+
+        first_w_nom = monthly_w_real * ((1.0 + infl_rate) ** horizon_years) if adjust_infl else monthly_w_real
+        init_p10, init_p25, init_p50, init_p75, init_p90 = np.percentile(vals, [10, 25, 50, 75, 90])
+        init_real_p50 = float(init_p50) / ((1.0 + infl_rate) ** horizon_years)
+        ret_points: list[RetirementYearPoint] = [
+            RetirementYearPoint(
+                year=horizon_years,
+                retirement_year=0,
+                p10=round(float(init_p10), 2),
+                p25=round(float(init_p25), 2),
+                p50=round(float(init_p50), 2),
+                p75=round(float(init_p75), 2),
+                p90=round(float(init_p90), 2),
+                real_p50=round(init_real_p50, 2),
+                survival_prob_pct=round(float(np.mean(vals > 0.0) * 100.0), 1),
+                monthly_withdrawal_nominal=round(first_w_nom, 2),
+            )
+        ]
+
+        for rm in range(n_ret_months):
+            ret_yr_idx = rm // 12
+            tot_yr_idx = horizon_years + ret_yr_idx
+            w_nom = monthly_w_real * ((1.0 + infl_rate) ** tot_yr_idx) if adjust_infl else monthly_w_real
+            alive = vals > 0.0
+            next_vals = np.where(alive, vals * growth_ret[:, rm] - w_nom, 0.0)
+            newly_ruined = alive & (next_vals <= 0.0)
+            depleted_month = np.where(newly_ruined & (depleted_month < 0), rm + 1, depleted_month)
+            vals = np.maximum(0.0, next_vals)
+
+            if (rm + 1) % 12 == 0:
+                ret_yr = ret_yr_idx + 1
+                tot_yr = horizon_years + ret_yr
+                p10, p25, p50, p75, p90 = np.percentile(vals, [10, 25, 50, 75, 90])
+                real_p50 = float(p50) / ((1.0 + infl_rate) ** tot_yr)
+                surv = float(np.mean(vals > 0.0) * 100.0)
+                ret_points.append(
+                    RetirementYearPoint(
+                        year=tot_yr,
+                        retirement_year=ret_yr,
+                        p10=round(float(p10), 2),
+                        p25=round(float(p25), 2),
+                        p50=round(float(p50), 2),
+                        p75=round(float(p75), 2),
+                        p90=round(float(p90), 2),
+                        real_p50=round(real_p50, 2),
+                        survival_prob_pct=round(surv, 1),
+                        monthly_withdrawal_nominal=round(w_nom, 2),
+                    )
+                )
+
+        last_pt = ret_points[-1]
+        ruined_months = depleted_month[depleted_month > 0]
+        median_dep_yr: int | None = (
+            max(1, int(round(float(np.median(ruined_months)) / 12.0))) if len(ruined_months) > 0 else None
+        )
+
+        # Binary search for max monthly withdrawal (today's purchasing power) with >= 90% survival probability
+        surv_zero = cls._survival_rate_for_withdrawal(start_vals, growth_ret, 0.0, horizon_years, infl_rate, adjust_infl)
+        if surv_zero < 90.0:
+            safe_w_90 = 0.0
+        else:
+            lo = 0.0
+            hi = max(float(init_real_p50) * 0.12 / 12.0, monthly_w_real * 2.0, 100.0)
+            for _ in range(5):
+                if cls._survival_rate_for_withdrawal(start_vals, growth_ret, hi, horizon_years, infl_rate, adjust_infl) < 90.0:
+                    break
+                hi *= 2.0
+            for _ in range(16):
+                mid = 0.5 * (lo + hi)
+                if cls._survival_rate_for_withdrawal(start_vals, growth_ret, mid, horizon_years, infl_rate, adjust_infl) >= 90.0:
+                    lo = mid
+                else:
+                    hi = mid
+            safe_w_90 = round(lo, 2)
+
+        return RetirementSimulationResult(
+            retirement_years=retirement_years,
+            monthly_withdrawal_real=round(monthly_w_real, 2),
+            first_year_monthly_withdrawal_nominal=round(first_w_nom, 2),
+            withdrawal_inflation_adjusted=adjust_infl,
+            survival_prob_pct=last_pt.survival_prob_pct,
+            depletion_prob_pct=round(max(0.0, 100.0 - last_pt.survival_prob_pct), 1),
+            median_depletion_years=median_dep_yr,
+            final_p10=last_pt.p10,
+            final_p50=last_pt.p50,
+            final_p90=last_pt.p90,
+            real_final_p50=last_pt.real_p50,
+            safe_monthly_withdrawal_90pct=safe_w_90,
+            yearly_projections=ret_points,
         )
 
     @staticmethod

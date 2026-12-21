@@ -18,6 +18,7 @@ import type {
   PresetEvidenceResponse,
   RebalanceFreq,
   RebalanceResponse,
+  SimulationModelKey,
   SimulationResponse,
 } from './types';
 
@@ -146,6 +147,10 @@ export const api = {
     inflation_pct: number;
     goal_amount: number;
     base_currency: CurrencyCode;
+    primary_model?: SimulationModelKey;
+    retirement_years?: number;
+    monthly_withdrawal?: number;
+    withdrawal_inflation_adjusted?: boolean;
   }) =>
     requestJson<SimulationResponse>('/api/simulate', {
       method: 'POST',
