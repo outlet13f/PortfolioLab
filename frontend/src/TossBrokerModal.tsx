@@ -153,6 +153,8 @@ export function TossBrokerModal({
   const [cancelingId, setCancelingId] = useState<string>('');
 
   const confirmCheckboxRef = useRef<HTMLInputElement | null>(null);
+  // Same orders after a failed or timed-out request → same ID, so the PC never sends them twice.
+  const liveRequestRef = useRef<{ key: string; id: string } | null>(null);
 
   useDialogLightDismiss(dialogRef);
 
@@ -296,8 +298,8 @@ export function TossBrokerModal({
       return;
     }
     for (const o of selectedOrders) {
-      if (o.order_type === 'LIMIT' && (!Number.isFinite(o.price) || o.price <= 0)) {
-        setFormError(`${o.symbol} (${o.name}): 지정가 주문은 0보다 큰 주문 단가를 입력해야 합니다.`);
+      if (!Number.isFinite(o.price) || o.price <= 0) {
+        setFormError(`${o.symbol} (${o.name}): 0보다 큰 주문 단가가 필요합니다. 시장가 주문은 지정가로 바꿔 참고 가격을 입력한 뒤 다시 선택하세요.`);
         return;
       }
     }
@@ -324,11 +326,17 @@ export function TossBrokerModal({
         side: o.side,
         order_type: o.order_type,
         quantity: Math.max(1, Math.round(o.quantity)),
-        price: o.order_type === 'LIMIT' ? o.price : 0,
+        price: o.price, // MARKET: only used to check the order limit
         is_etf: o.is_etf,
       }));
+      const key = JSON.stringify([selectedAccountSeq, haltBuyOnSellError, payloadOrders]);
+      if (!dryRun && liveRequestRef.current?.key !== key) {
+        const bytes = crypto.getRandomValues(new Uint8Array(16));
+        liveRequestRef.current = { key, id: Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('') };
+      }
       const res = await api.executeTossOrders(
         {
+          request_id: dryRun ? '' : liveRequestRef.current?.id,
           account_seq: selectedAccountSeq,
           dry_run: dryRun,
           confirm_live: dryRun ? false : confirmLive,
@@ -341,6 +349,7 @@ export function TossBrokerModal({
       );
       setExecResult(res);
       if (!dryRun) {
+        liveRequestRef.current = null;
         setConfirmLive(false);
       }
     } catch (err) {
@@ -868,6 +877,7 @@ export function TossBrokerModal({
                       value={maxTotalKrw}
                       onChange={(e) => setMaxTotalKrw(Math.max(100_000, Number(e.target.value) || 10_000_000))}
                     />
+                    <span style={{ fontSize: '0.78rem', color: 'var(--text-muted)' }}>내 PC toss.json의 max_order_krw(기본 2억 원)보다 높일 수는 없습니다.</span>
                   </div>
                   <div style={{ fontSize: '0.82rem' }}>
                     <div>
@@ -1003,7 +1013,7 @@ export function TossBrokerModal({
                     style={{ marginBlockStart: '0.2rem' }}
                   />
                   <label htmlFor={`${uid}-confirm-live`} style={{ fontSize: '0.84rem', fontWeight: 700, color: 'var(--warn-text)' }}>
-                    [2단계 실전 주문 최종 승인] 위 종목·수량·지정가 및 대상 계좌를 직접 확인했으며, 내 토스증권 실계좌로 실제 매도·매수 주문을 전송하는 것에 동의합니다.
+                    [2단계 실전 주문 최종 승인] 위 종목·수량·지정가 및 대상 계좌를 직접 확인했으며, 내 토스증권 실계좌로 실제 매도·매수 주문을 전송하는 것에 동의합니다. 전송하면 내 PC 터미널에서 한 번 더 승인을 요청합니다.
                   </label>
                 </div>
 
@@ -1014,7 +1024,7 @@ export function TossBrokerModal({
                   disabled={execLoading || selectedOrders.length === 0}
                 >
                   {execLoading
-                    ? '토스증권 실계좌로 주문 전송 중...'
+                    ? '내 PC 터미널에서 yes 를 입력해 승인하세요 (90초)...'
                     : `2단계: 토스증권 실계좌 주문 전송 (${selectedOrders.length}건)`}
                 </button>
               </div>

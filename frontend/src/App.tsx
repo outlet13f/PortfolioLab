@@ -309,7 +309,7 @@ export default function App() {
         throw new Error(
           status.found
             ? `페어링 코드(${cleaned})의 내 PC 브리지 응답이 끊어졌습니다. 터미널에서 브리지가 실행 중인지 확인해 주세요.`
-            : `페어링 코드(${cleaned})를 찾을 수 없습니다. 내 PC 터미널에 표시된 6자리 코드를 확인해 주세요.`,
+            : `페어링 코드(${cleaned})를 찾을 수 없습니다. 내 PC 터미널에 표시된 연결 코드를 확인해 주세요.`,
         );
       }
       setPairedBridge(status);

@@ -10,6 +10,8 @@ from dataclasses import dataclass, field
 CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
 SESSION_IDLE_TTL_SEC = 7200.0
 ACTIVE_HEARTBEAT_WINDOW_SEC = 45.0
+# The code alone grants access to a visitor's PC, so it must not be guessable (32^10 = 2^50).
+CODE_LENGTH = 10
 
 
 @dataclass
@@ -79,11 +81,10 @@ class CLIBridgeHub:
         return cleaned[:12]
 
     def _generate_code(self) -> str:
-        for _ in range(50):
-            candidate = "".join(secrets.choice(CODE_ALPHABET) for _ in range(6))
+        while True:
+            candidate = "".join(secrets.choice(CODE_ALPHABET) for _ in range(CODE_LENGTH))
             if candidate not in self._sessions:
                 return candidate
-        return "".join(secrets.choice(CODE_ALPHABET) for _ in range(8))
 
     def register(
         self,
@@ -96,7 +97,7 @@ class CLIBridgeHub:
         self._cleanup_expired()
         pref = self._normalize_code(preferred_code)
         now = time.monotonic()
-        if pref and len(pref) >= 4:
+        if len(pref) >= CODE_LENGTH:
             existing = self._sessions.get(pref)
             # Reuse preferred code only if unoccupied or offline (e.g. after server restart or bridge reconnect)
             if existing is None or not existing.is_online(now):
@@ -261,4 +262,4 @@ class CLIBridgeHub:
                 sess.pending_jobs.remove(job)
             except ValueError:
                 pass
-            raise TimeoutError("내 PC CLI 실행 응답 시간이 초과되었습니다 (80초).") from exc
+            raise TimeoutError(f"내 PC 응답 시간이 초과되었습니다 ({timeout:.0f}초).") from exc

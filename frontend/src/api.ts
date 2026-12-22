@@ -84,7 +84,9 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
     let detail = `요청 실패 (${res.status})`;
     try {
       const body = await res.json();
-      if (body?.detail) detail = String(body.detail);
+      // 422 validation errors arrive as a list
+      if (Array.isArray(body?.detail)) detail = body.detail.map((d: { msg?: string }) => d.msg).join(' / ');
+      else if (body?.detail) detail = String(body.detail);
     } catch {
       // ignore
     }
@@ -394,6 +396,7 @@ export const api = {
       dry_run: boolean;
       confirm_live: boolean;
       halt_buy_on_sell_error: boolean;
+      request_id?: string;
       max_total_krw: number;
       fx_usdkrw: number;
       orders: TossOrderLineRequest[];

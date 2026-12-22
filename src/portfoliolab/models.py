@@ -217,8 +217,9 @@ class AIDesignRequest(BaseModel):
     messages: list[InterviewMessage] = Field(default_factory=list)
     holdings: list[HoldingItem] = Field(default_factory=list)
     provider: AIProviderType = "auto"
-    gemini_model: str = "gemini-3-flash"
-    claude_model: str = "sonnet"
+    # Passed to a CLI as an argument: must not be able to look like an option or a shell operator
+    gemini_model: str = Field("gemini-3-flash", pattern=r"^([A-Za-z0-9][A-Za-z0-9._-]{0,63})?$")
+    claude_model: str = Field("sonnet", pattern=r"^([A-Za-z0-9][A-Za-z0-9._-]{0,63})?$")
     execution_target: AIExecutionTarget = "auto"
     bridge_code: str = ""
 
@@ -293,7 +294,8 @@ class TossExecuteOrdersRequest(BaseModel):
     dry_run: bool = True
     confirm_live: bool = False
     halt_buy_on_sell_error: bool = True
-    max_total_krw: float = Field(200_000_000.0, ge=100_000.0)
+    request_id: str = Field("", max_length=64, description="Required for live orders; the same ID is never sent twice")
+    max_total_krw: float = Field(200_000_000.0, ge=100_000.0, description="Can only lower the limit set on the PC")
     fx_usdkrw: float = Field(1380.0, gt=0.0)
     orders: list[TossOrderLineRequest]
     bridge_code: str = ""

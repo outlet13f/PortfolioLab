@@ -12,8 +12,9 @@ export default defineConfig({
   server: {
     port: 5173,
     proxy: {
-      '/api': 'http://127.0.0.1:8765',
-      '/bridge.py': 'http://127.0.0.1:8765',
+      // Keep the browser's Host so the API's same-origin check passes in development
+      '/api': { target: 'http://127.0.0.1:8765', changeOrigin: false },
+      '/bridge.py': { target: 'http://127.0.0.1:8765', changeOrigin: false },
     },
   },
 });

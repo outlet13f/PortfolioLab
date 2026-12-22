@@ -3,18 +3,19 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+from collections.abc import Awaitable, Callable
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from fastapi import FastAPI, File, Header, HTTPException, Query, Request, UploadFile
-from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import HTMLResponse, PlainTextResponse, Response
+from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from portfoliolab.ai_advisor import AIAdvisorService, get_cli_availability
 from portfoliolab.bridge_hub import CLIBridgeHub
 from portfoliolab.catalog import get_presets
-from portfoliolab.client_bridge import get_toss_status, handle_toss_action
+from portfoliolab.client_bridge import APPROVAL_TIMEOUT_SEC, get_toss_status, handle_toss_action, is_loopback_host
 from portfoliolab.discovery import PortfolioDiscoveryService
 from portfoliolab.evidence import PresetEvidenceService
 from portfoliolab.exporter import render_portfolio_markdown, render_rebalance_csv
@@ -60,6 +61,25 @@ from portfoliolab.storage import Storage
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 BRIDGE_SCRIPT_PATH = Path(__file__).resolve().parent / "client_bridge.py"
 _SAFE_HOST_RE = re.compile(r"^[A-Za-z0-9._:\-\[\]]+$")
+# Actions a person must confirm on the PC: leave time for the prompt and then for sending the orders.
+_APPROVED_TOSS_ACTIONS = ("toss_execute", "toss_cancel_order")
+_APPROVED_TOSS_TIMEOUT_SEC = APPROVAL_TIMEOUT_SEC + 150.0
+
+
+def _is_cross_site(request: Request) -> bool:
+    """True when a browser says another site's page made this request. Scripts and the bridge send no Origin."""
+    origin = request.headers.get("origin")
+    if origin is None:
+        return False
+    own_hosts = {request.headers.get("host"), request.headers.get("x-forwarded-host")}
+    return not origin.startswith(("http://", "https://")) or urlsplit(origin).netloc not in own_hosts
+
+
+def _require_this_machine(request: Request) -> None:
+    """The Toss keys on this machine are for its own user: refuse remote clients and DNS-rebinding pages."""
+    peer = request.client.host if request.client else ""
+    if peer not in ("127.0.0.1", "::1") or not is_loopback_host(request.headers.get("host")):
+        raise HTTPException(status_code=403, detail="토스증권 기능은 이 PC에서 localhost로 접속했을 때만 쓸 수 있습니다. 내 PC 브리지를 연결해 주세요.")
 
 
 def _resolve_public_server_url(request: Request) -> str:
@@ -92,12 +112,14 @@ def create_app(db_path: Path | str | None = None) -> FastAPI:
         version="0.1.0",
         description="AI-assisted KR/US Stock & ETF Portfolio Architect, Quantitative Backtester, and Rebalancer",
     )
-    app.add_middleware(
-        CORSMiddleware,
-        allow_origins=["*"],
-        allow_methods=["*"],
-        allow_headers=["*"],
-    )
+
+    @app.middleware("http")
+    async def refuse_cross_site_requests(
+        request: Request, call_next: Callable[[Request], Awaitable[Response]]
+    ) -> Response:
+        if request.url.path.startswith("/api/") and _is_cross_site(request):
+            return JSONResponse({"detail": "다른 사이트에서 보낸 요청은 허용되지 않습니다."}, status_code=403)
+        return await call_next(request)
 
     app.state.storage = storage
     app.state.market = market
@@ -291,7 +313,7 @@ def create_app(db_path: Path | str | None = None) -> FastAPI:
             raise HTTPException(status_code=401, detail=str(exc)) from exc
         return {"accepted": accepted}
 
-    async def _route_toss_action(action: str, payload: dict, bridge_code: str) -> dict:
+    async def _route_toss_action(request: Request, action: str, payload: dict, bridge_code: str) -> dict:
         code = bridge_code.strip()
         if code:
             try:
@@ -299,7 +321,7 @@ def create_app(db_path: Path | str | None = None) -> FastAPI:
                     code=code,
                     action=action,
                     payload=payload,
-                    timeout=60.0,
+                    timeout=_APPROVED_TOSS_TIMEOUT_SEC if action in _APPROVED_TOSS_ACTIONS else 60.0,
                 )
             except (LookupError, ConnectionError, TimeoutError) as exc:
                 raise HTTPException(status_code=502, detail=str(exc)) from exc
@@ -311,43 +333,48 @@ def create_app(db_path: Path | str | None = None) -> FastAPI:
                 )
             return inner or job_res
 
+        _require_this_machine(request)
         res = await asyncio.to_thread(handle_toss_action, action, payload)
         if not ("results" in res or res.get("ok")):
             raise HTTPException(status_code=400, detail=str(res.get("error") or "토스증권 요청에 실패했습니다."))
         return res
 
     @app.get("/api/toss/status")
-    async def toss_status(bridge_code: str = Query("")) -> dict:
+    async def toss_status(request: Request, bridge_code: str = Query("")) -> dict:
         if bridge_code.strip():
-            res = await _route_toss_action("toss_status", {}, bridge_code)
+            res = await _route_toss_action(request, "toss_status", {}, bridge_code)
             bridge_hub.update_toss_status(bridge_code, res)
             return res
+        _require_this_machine(request)
         return {"ok": True, **get_toss_status()}
 
     @app.post("/api/toss/sync")
-    async def toss_sync(req: TossSyncRequest) -> dict:
+    async def toss_sync(request: Request, req: TossSyncRequest) -> dict:
         return await _route_toss_action(
+            request,
             "toss_sync",
             {"account_seq": req.account_seq},
             req.bridge_code,
         )
 
     @app.post("/api/toss/orders/execute")
-    async def toss_execute_orders(req: TossExecuteOrdersRequest) -> dict:
+    async def toss_execute_orders(request: Request, req: TossExecuteOrdersRequest) -> dict:
         payload = req.model_dump(exclude={"bridge_code"})
-        return await _route_toss_action("toss_execute", payload, req.bridge_code)
+        return await _route_toss_action(request, "toss_execute", payload, req.bridge_code)
 
     @app.post("/api/toss/orders/list")
-    async def toss_list_orders(req: TossOrdersQueryRequest) -> dict:
+    async def toss_list_orders(request: Request, req: TossOrdersQueryRequest) -> dict:
         return await _route_toss_action(
+            request,
             "toss_list_orders",
             {"account_seq": req.account_seq, "status_filter": req.status_filter},
             req.bridge_code,
         )
 
     @app.post("/api/toss/orders/cancel")
-    async def toss_cancel_order(req: TossCancelOrderRequest) -> dict:
+    async def toss_cancel_order(request: Request, req: TossCancelOrderRequest) -> dict:
         return await _route_toss_action(
+            request,
             "toss_cancel_order",
             {"order_id": req.order_id, "account_seq": req.account_seq},
             req.bridge_code,

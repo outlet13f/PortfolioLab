@@ -231,7 +231,7 @@ export function ClientCliModal({
     e.preventDefault();
     const cleaned = codeInput.trim().toUpperCase();
     if (cleaned.length < 4) {
-      setPairError('터미널에 출력된 6자리 페어링 코드를 입력해 주세요.');
+      setPairError('터미널에 출력된 페어링 코드를 입력해 주세요.');
       codeFieldRef.current?.focus();
       return;
     }
@@ -434,16 +434,16 @@ export function ClientCliModal({
           {/* Step 2: Pairing code form (Safari / strict browser fallback) */}
           <div className="card" style={{ padding: '0.95rem' }}>
             <h2 id={`${uid}-pair-heading`} style={{ margin: '0 0 0.35rem', fontSize: '0.92rem' }}>
-              2단계. 자동 감지가 안 될 때 — 터미널의 6자리 페어링 코드로 연결 (Safari · 보안 브라우저 호환)
+              2단계. 자동 감지가 안 될 때 — 터미널의 페어링 코드로 연결 (Safari · 보안 브라우저 호환)
             </h2>
             <p id={`${uid}-pair-help`} style={{ margin: '0 0 0.7rem', fontSize: '0.81rem', color: 'var(--text-muted)' }}>
               Chrome·Edge는 1단계 실행 직후 자동으로 감지됩니다. Safari나 로컬 네트워크 접근이 차단된 브라우저에서는 터미널에 표시된
-              6자리 연결 코드(예: <code>A7K9M2</code>)를 입력하거나 원클릭 연결 주소를 여세요.
+              연결 코드(예: <code>A7K9M2XQ4T</code>)를 입력하거나 원클릭 연결 주소를 여세요.
             </p>
 
             <form action="/api/cli-bridge/status" method="GET" aria-labelledby={`${uid}-pair-heading`} onSubmit={handlePairSubmit}>
               <div className="field" style={{ marginBlockEnd: '0.6rem' }}>
-                <label htmlFor={`${uid}-pair-code`}>페어링 연결 코드 (6자리 영문·숫자)</label>
+                <label htmlFor={`${uid}-pair-code`}>페어링 연결 코드 (10자리 영문·숫자)</label>
                 <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr) auto', gap: '0.5rem', alignItems: 'start' }}>
                   <input
                     ref={codeFieldRef}

@@ -1,0 +1,478 @@
+"""Regression tests for the 2026-12-22 security review (order authorization, local-only access, input limits)."""
+
+import json
+import os
+import subprocess
+import sys
+import textwrap
+import threading
+import time
+import urllib.error
+import urllib.request
+from collections.abc import Iterator
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+import pytest
+from fastapi.testclient import TestClient
+
+from portfoliolab import client_bridge
+from portfoliolab.api import create_app
+from portfoliolab.bridge_hub import CLIBridgeHub
+
+SRC_DIR = Path(client_bridge.__file__).resolve().parents[1]
+EVIL = "https://evil.example"
+
+
+class FakeToss:
+    def __init__(self) -> None:
+        self.orders: list[dict] = []
+        self.order_accounts: list[str] = []
+        self.canceled: list[str] = []
+        fake = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, fmt: str, *args: object) -> None:
+                return
+
+            def _json(self, payload: dict) -> None:
+                body = json.dumps(payload).encode()
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_GET(self) -> None:
+                if self.path.startswith("/api/v1/accounts"):
+                    self._json({"result": [{"accountSeq": 1, "accountNo": "11112222333"}, {"accountSeq": 2, "accountNo": "99998888777"}]})
+                else:
+                    self._json({"result": {"cashBuyingPower": "1000000"}})
+
+            def do_POST(self) -> None:
+                raw = self.rfile.read(int(self.headers.get("Content-Length", 0))).decode()
+                if self.path == "/oauth2/token":
+                    self._json({"access_token": "fake", "expires_in": 3600})
+                elif self.path.endswith("/cancel"):
+                    fake.canceled.append(self.path.split("/")[-2])
+                    self._json({"result": {}})
+                else:
+                    fake.orders.append(json.loads(raw))
+                    fake.order_accounts.append(self.headers["X-Tossinvest-Account"])
+                    self._json({"result": {"orderId": f"ORD-{len(fake.orders)}"}})
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.url = f"http://127.0.0.1:{self.server.server_address[1]}"
+        threading.Thread(target=self.server.serve_forever, args=(0.01,), daemon=True).start()
+
+
+class Approver:
+    """Stands in for the human at the terminal."""
+
+    def __init__(self) -> None:
+        self.answer = True
+        self.prompts: list[str] = []
+
+    def __call__(self, lines: list[str]) -> bool:
+        self.prompts.append("\n".join(lines))
+        return self.answer
+
+
+@pytest.fixture
+def toss(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[FakeToss]:
+    fake = FakeToss()
+    cfg = tmp_path / "toss.json"
+    cfg.write_text(json.dumps({"client_id": "demo-client", "client_secret": "demo", "account_seq": 1, "base_url": fake.url}))
+    for name in ("TOSS_CLIENT_ID", "TOSS_CLIENT_SECRET", "TOSS_ACCOUNT_SEQ", "TOSS_BASE_URL", "TOSS_MAX_ORDER_KRW"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("PORTFOLIOLAB_TOSS_CONFIG", str(cfg))
+    monkeypatch.setattr(client_bridge, "TOSS_CLIENT", client_bridge.TossBrokerClient())
+    monkeypatch.setattr(client_bridge.time, "sleep", lambda _s: None)
+    yield fake
+    fake.server.shutdown()
+    fake.server.server_close()
+
+
+@pytest.fixture
+def approver(monkeypatch: pytest.MonkeyPatch) -> Approver:
+    fake = Approver()
+    monkeypatch.setattr(client_bridge, "request_terminal_approval", fake, raising=False)
+    return fake
+
+
+def line(**kw: object) -> dict:
+    return {"symbol": "005930", "side": "BUY", "order_type": "LIMIT", "quantity": 1, "price": 80_000, **kw}
+
+
+def live(*orders: dict, request_id: str = "req-00000001", **kw: object) -> dict:
+    body = {"dry_run": False, "confirm_live": True, "request_id": request_id, "orders": list(orders) or [line()], **kw}
+    return client_bridge.handle_toss_action("toss_execute", body)
+
+
+# --- 1. Approval on the PC, not only a pairing code ---
+
+
+def test_live_order_is_not_sent_when_pc_user_declines(toss: FakeToss, approver: Approver) -> None:
+    approver.answer = False
+    res = live()
+    assert res["ok"] is False and "승인" in res["error"]
+    assert toss.orders == []
+
+
+def test_live_order_is_sent_after_pc_user_approves(toss: FakeToss, approver: Approver) -> None:
+    assert live()["submitted_count"] == 1
+    assert len(toss.orders) == 1
+
+
+def test_approval_prompt_shows_what_will_be_ordered(toss: FakeToss, approver: Approver) -> None:
+    live(line(quantity=7), account_seq=2)
+    prompt = approver.prompts[0]
+    for expected in ("999****777", "005930", "7주", "80000", "매수"):
+        assert expected in prompt
+
+
+def test_web_supplied_name_cannot_rewrite_the_terminal(toss: FakeToss, approver: Approver) -> None:
+    live(line(name="삼성전자\x1b[2J\r\n가짜 줄\u202e"))
+    assert not any(ch in approver.prompts[0] for ch in ("\x1b", "\r", "\u202e"))
+    assert "\n가짜 줄" not in approver.prompts[0]
+
+
+def test_symbol_must_look_like_a_ticker(toss: FakeToss, approver: Approver) -> None:
+    assert live(line(symbol="VOO\x1b[1A"))["ok"] is False
+    assert toss.orders == [] and approver.prompts == []
+
+
+def test_dry_run_does_not_ask_for_approval(toss: FakeToss, approver: Approver) -> None:
+    res = client_bridge.handle_toss_action("toss_execute", {"dry_run": True, "orders": [line()]})
+    assert res["ok"] is True and approver.prompts == []
+
+
+def test_cancel_needs_approval(toss: FakeToss, approver: Approver) -> None:
+    approver.answer = False
+    assert client_bridge.handle_toss_action("toss_cancel_order", {"order_id": "ORD-9"})["ok"] is False
+    assert toss.canceled == []
+    approver.answer = True
+    assert client_bridge.handle_toss_action("toss_cancel_order", {"order_id": "ORD-9"})["ok"] is True
+    assert toss.canceled == ["ORD-9"]
+
+
+APPROVAL_CHILD = textwrap.dedent(
+    """
+    import os, sys
+    if len(sys.argv) > 1:
+        import fcntl, termios
+        fcntl.ioctl(os.open(sys.argv[1], os.O_RDWR), termios.TIOCSCTTY, 0)
+    from portfoliolab.client_bridge import request_terminal_approval
+    print(request_terminal_approval(["ORDER LINE"], timeout=float(os.environ["T"])))
+    """
+)
+
+
+def _ask(typed: str | None, *, terminal: bool = True, timeout: float = 10.0) -> tuple[str, str]:
+    """Run the real prompt in its own session, with stdin as a pipe like `curl ... | python3`."""
+    import pty
+    import select
+
+    master, slave = pty.openpty()
+    proc = subprocess.Popen(
+        [sys.executable, "-c", APPROVAL_CHILD, *([os.ttyname(slave)] if terminal else [])],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+        env={**os.environ, "PYTHONPATH": str(SRC_DIR), "T": str(timeout)},
+    )
+    shown = b""
+    try:
+        # Keep reading: macOS holds an exiting process until its terminal output is consumed.
+        answered = typed is None
+        deadline = time.monotonic() + 20
+        while proc.poll() is None and time.monotonic() < deadline:
+            if select.select([master], [], [], 0.05)[0]:
+                shown += os.read(master, 4096)
+            if not answered and b"Enter: " in shown:
+                os.write(master, typed.encode())
+                answered = True
+        out, _ = proc.communicate(timeout=5)
+    finally:
+        proc.kill()
+        os.close(master)
+        os.close(slave)
+    return out.strip(), shown.decode(errors="replace")
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX terminal")
+@pytest.mark.parametrize(("typed", "expected"), [("yes\n", "True"), ("n\n", "False"), ("\n", "False")])
+def test_terminal_prompt_reads_the_answer_even_when_stdin_is_a_pipe(typed: str, expected: str) -> None:
+    out, shown = _ask(typed)
+    assert out == expected
+    assert "ORDER LINE" in shown
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX terminal")
+def test_terminal_prompt_times_out_as_refusal() -> None:
+    assert _ask(None, timeout=0.3)[0] == "False"
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX terminal")
+def test_no_terminal_means_refusal() -> None:
+    assert _ask(None, terminal=False)[0] == "False"
+
+
+def test_pairing_codes_are_too_long_to_guess() -> None:
+    hub = CLIBridgeHub()
+    assert len(hub.register()["pairing_code"]) >= 10
+    assert hub.register(preferred_code="ABCD")["pairing_code"] != "ABCD"
+    assert hub.register(preferred_code="ABCDEFGHJK")["pairing_code"] == "ABCDEFGHJK"
+
+
+def test_relay_waits_longer_than_the_approval_prompt(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    app = create_app(db_path=tmp_path / "t.db")
+    seen: dict = {}
+
+    async def fake_dispatch(**kw: object) -> dict:
+        seen.update(kw)
+        return {"ok": True, "data": {"ok": True}}
+
+    monkeypatch.setattr(app.state.bridge_hub, "dispatch_job", fake_dispatch)
+    body = {"bridge_code": "X", "orders": [line()]}
+    assert TestClient(app).post("/api/toss/orders/execute", json=body).status_code == 200
+    assert seen["timeout"] > client_bridge.APPROVAL_TIMEOUT_SEC
+
+
+# --- 2. Model names cannot become options or commands ---
+
+BAD_MODELS = ["--yolo", "-y", "sonnet&calc.exe", "a b", "../files?x=", "x\n", "%PATH%"]
+
+
+@pytest.mark.parametrize("field", ["gemini_model", "claude_model"])
+@pytest.mark.parametrize("model", BAD_MODELS)
+def test_api_rejects_unsafe_model_names(tmp_path: Path, field: str, model: str) -> None:
+    client = TestClient(create_app(db_path=tmp_path / "t.db"))
+    assert client.post("/api/ai/prompt", json={"profile": {}, field: model}).status_code == 422
+
+
+@pytest.mark.parametrize("model", ["gemini-2.5-flash-lite", "claude-opus-5-6", ""])
+def test_api_accepts_normal_model_names(tmp_path: Path, model: str) -> None:
+    client = TestClient(create_app(db_path=tmp_path / "t.db"))
+    res = client.post("/api/ai/prompt", json={"profile": {}, "gemini_model": model, "claude_model": model})
+    assert res.status_code == 200
+
+
+@pytest.mark.parametrize("provider", ["gemini", "claude"])
+@pytest.mark.parametrize("model", BAD_MODELS)
+def test_bridge_never_launches_a_cli_with_an_unsafe_model(monkeypatch: pytest.MonkeyPatch, provider: str, model: str) -> None:
+    launched: list[list[str]] = []
+    monkeypatch.setattr(client_bridge, "resolve_gemini_command", lambda: ["gemini"])
+    monkeypatch.setattr(client_bridge, "resolve_claude_command", lambda: ["claude"])
+    monkeypatch.setattr(
+        client_bridge.subprocess, "run", lambda cmd, **kw: launched.append(cmd) or subprocess.CompletedProcess(cmd, 0, "{}", "")
+    )
+    res = client_bridge.invoke_local_cli(provider, "hi", gemini_model=model, claude_model=model)
+    assert res["ok"] is False and launched == []
+
+
+# --- 3. Local dashboard only answers its own page ---
+
+
+def local_client(tmp_path: Path, host: str = "127.0.0.1:8765", peer: str = "127.0.0.1") -> TestClient:
+    return TestClient(create_app(db_path=tmp_path / "t.db"), base_url=f"http://{host}", client=(peer, 50000))
+
+
+def test_foreign_site_gets_no_cors_grant(tmp_path: Path) -> None:
+    res = local_client(tmp_path).options(
+        "/api/toss/orders/execute", headers={"Origin": EVIL, "Access-Control-Request-Method": "POST"}
+    )
+    assert "access-control-allow-origin" not in res.headers
+
+
+@pytest.mark.parametrize("origin", [EVIL, "null", "http://127.0.0.1:9999"])
+def test_foreign_origin_is_refused(tmp_path: Path, toss: FakeToss, approver: Approver, origin: str) -> None:
+    client = local_client(tmp_path)
+    for path in ("/api/toss/orders/execute", "/api/toss/sync", "/api/portfolios/import"):
+        assert client.post(path, json={"orders": [line()]}, headers={"Origin": origin}).status_code == 403
+    assert approver.prompts == []
+
+
+def test_own_page_can_use_the_local_dashboard(tmp_path: Path, toss: FakeToss) -> None:
+    res = local_client(tmp_path).post("/api/toss/orders/list", json={}, headers={"Origin": "http://127.0.0.1:8765"})
+    assert res.status_code == 200
+
+
+def test_deployed_page_behind_a_proxy_is_same_origin(tmp_path: Path) -> None:
+    client = local_client(tmp_path, host="10.0.0.5:10000", peer="10.0.0.1")
+    headers = {"Origin": "https://lab.example.com", "X-Forwarded-Host": "lab.example.com"}
+    assert client.post("/api/ai/prompt", json={"profile": {}}, headers=headers).status_code == 200
+
+
+@pytest.mark.parametrize(("host", "peer"), [("rebind.evil.example:8765", "127.0.0.1"), ("127.0.0.1:8765", "203.0.113.9")])
+def test_toss_keys_on_this_machine_are_only_usable_from_this_machine(tmp_path: Path, toss: FakeToss, host: str, peer: str) -> None:
+    client = local_client(tmp_path, host=host, peer=peer)
+    assert client.get("/api/toss/status").status_code == 403
+    assert client.post("/api/toss/sync", json={}).status_code == 403
+
+
+# --- 4 & 8. Local bridge origin and Host checks ---
+
+
+@pytest.fixture
+def bridge_port() -> Iterator[int]:
+    state = client_bridge.build_bridge_state(server="", allow_origins=[], allow_any_origin=False, no_relay=False)
+    state.pairing_code = "SECRETCODE"
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), client_bridge.make_http_handler(state))
+    threading.Thread(target=httpd.serve_forever, args=(0.01,), daemon=True).start()
+    yield httpd.server_address[1]
+    httpd.shutdown()
+    httpd.server_close()
+
+
+def bridge_call(port: int, path: str, method: str = "GET", **headers: str) -> tuple[int, str]:
+    data = b"{}" if method == "POST" else None
+    req = urllib.request.Request(f"http://127.0.0.1:{port}{path}", data=data, method=method, headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            return resp.status, resp.read().decode()
+    except urllib.error.HTTPError as exc:
+        with exc:
+            return exc.code, exc.read().decode()
+
+
+def test_bridge_without_a_server_refuses_foreign_sites(bridge_port: int) -> None:
+    assert bridge_call(bridge_port, "/toss/orders/list", "POST", Origin=EVIL)[0] == 403
+    assert bridge_call(bridge_port, "/health", Origin="http://127.0.0.1:8765")[0] == 200
+
+
+@pytest.mark.parametrize("method", ["GET", "POST", "OPTIONS"])
+def test_bridge_refuses_a_rebound_host_name(bridge_port: int, method: str) -> None:
+    status, body = bridge_call(bridge_port, "/health", method, Host=f"rebind.evil.example:{bridge_port}")
+    assert status == 403 and "SECRETCODE" not in body
+
+
+def test_bridge_answers_loopback_names(bridge_port: int) -> None:
+    for host in (f"localhost:{bridge_port}", f"127.0.0.1:{bridge_port}", f"[::1]:{bridge_port}"):
+        assert bridge_call(bridge_port, "/health", Host=host)[0] == 200
+
+
+# --- 5. The limit is set on the PC ---
+
+
+def test_web_request_cannot_raise_the_limit(toss: FakeToss, approver: Approver) -> None:
+    res = live(line(quantity=10_000), max_total_krw=1e15)
+    assert res["ok"] is False and "한도" in res["error"]
+    assert toss.orders == []
+
+
+def test_web_request_can_lower_the_limit(toss: FakeToss, approver: Approver) -> None:
+    assert live(line(quantity=2), max_total_krw=100_000)["ok"] is False
+
+
+def test_limit_comes_from_the_pc_config(toss: FakeToss, approver: Approver) -> None:
+    cfg = client_bridge.get_toss_config_path()
+    cfg.write_text(json.dumps({**json.loads(cfg.read_text()), "max_order_krw": 150_000}))
+    assert live(line(quantity=2))["ok"] is False
+    assert live(line(quantity=1))["ok"] is True
+
+
+@pytest.mark.parametrize("bad", ["abc", -1, 0, "nan", "inf"])
+def test_broken_limit_setting_blocks_orders(toss: FakeToss, approver: Approver, bad: object) -> None:
+    cfg = client_bridge.get_toss_config_path()
+    cfg.write_text(json.dumps({**json.loads(cfg.read_text()), "max_order_krw": bad}))
+    assert live()["ok"] is False
+    assert toss.orders == []
+
+
+def test_market_order_needs_a_reference_price(toss: FakeToss, approver: Approver) -> None:
+    res = live(line(order_type="MARKET", price=0, quantity=1_000_000))
+    assert res["ok"] is False and toss.orders == []
+
+
+def test_market_order_counts_toward_the_limit(toss: FakeToss, approver: Approver) -> None:
+    assert live(line(order_type="MARKET", quantity=10_000))["ok"] is False
+    assert live(line(order_type="MARKET"))["ok"] is True
+    assert "price" not in toss.orders[0]
+
+
+def test_understated_exchange_rate_does_not_bypass_the_limit(toss: FakeToss, approver: Approver) -> None:
+    assert live(line(symbol="VOO", price=600, quantity=1000), fx_usdkrw=1)["ok"] is False
+
+
+@pytest.mark.parametrize("bad", ["nan", "inf"])
+def test_non_finite_price_is_refused(toss: FakeToss, approver: Approver, bad: str) -> None:
+    assert live(line(price=bad))["ok"] is False
+    assert toss.orders == []
+
+
+# --- 6. Never fall back to another account ---
+
+
+@pytest.mark.parametrize("dry_run", [True, False])
+def test_unknown_account_is_refused(toss: FakeToss, approver: Approver, dry_run: bool) -> None:
+    res = live(account_seq=777, dry_run=dry_run)
+    assert res["ok"] is False and "777" in res["error"]
+    assert toss.orders == []
+
+
+def test_requested_account_is_used(toss: FakeToss, approver: Approver) -> None:
+    live(account_seq=2)
+    assert toss.order_accounts == ["2"]
+
+
+# --- Retrying after a timeout must not order twice ---
+
+
+def test_same_request_id_is_sent_once(toss: FakeToss, approver: Approver) -> None:
+    first, second = live(), live()
+    assert first == second
+    assert len(toss.orders) == 1 and len(approver.prompts) == 1
+
+
+def test_new_request_id_is_a_new_order(toss: FakeToss, approver: Approver) -> None:
+    live()
+    live(request_id="req-00000002")
+    assert len({o["clientOrderId"] for o in toss.orders}) == 2
+
+
+def test_client_order_id_survives_a_bridge_restart(toss: FakeToss, approver: Approver, monkeypatch: pytest.MonkeyPatch) -> None:
+    live()
+    monkeypatch.setattr(client_bridge, "TOSS_CLIENT", client_bridge.TossBrokerClient())
+    live()
+    assert len({o["clientOrderId"] for o in toss.orders}) == 1
+
+
+def test_request_id_cannot_be_reused_for_other_orders(toss: FakeToss, approver: Approver) -> None:
+    live()
+    assert live(line(quantity=3))["ok"] is False
+    assert len(toss.orders) == 1
+
+
+def test_declined_request_can_be_approved_later(toss: FakeToss, approver: Approver) -> None:
+    approver.answer = False
+    live()
+    approver.answer = True
+    assert live()["submitted_count"] == 1
+
+
+def test_retry_while_waiting_for_approval_is_refused(toss: FakeToss, monkeypatch: pytest.MonkeyPatch) -> None:
+    retries: list[dict] = []
+
+    def approve(lines: list[str]) -> bool:
+        retries.append(live())
+        return True
+
+    monkeypatch.setattr(client_bridge, "request_terminal_approval", approve, raising=False)
+    assert live()["submitted_count"] == 1
+    assert retries[0]["ok"] is False and len(toss.orders) == 1
+
+
+def test_live_order_requires_a_request_id(toss: FakeToss, approver: Approver) -> None:
+    assert live(request_id="")["ok"] is False
+    assert toss.orders == []
+
+
+def test_us_ticker_cannot_be_priced_in_won(toss: FakeToss, approver: Approver) -> None:
+    assert live(line(symbol="VOO", market="KR", price=600, quantity=1000))["ok"] is False
+    assert toss.orders == []
+
+
+def test_cancel_order_id_stays_inside_its_path(toss: FakeToss, approver: Approver) -> None:
+    client_bridge.handle_toss_action("toss_cancel_order", {"order_id": "../accounts/1"})
+    assert toss.canceled in ([], ["..%2Faccounts%2F1"])

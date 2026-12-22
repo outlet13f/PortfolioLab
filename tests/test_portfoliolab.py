@@ -1316,7 +1316,8 @@ def test_toss_securities_local_bridge_dry_run_safety_and_relay(tmp_path: Path, m
         client_bridge.TOSS_CLIENT = client_bridge.TossBrokerClient()
 
         app = create_app(db_path=tmp_path / "test.db")
-        client = TestClient(app)
+        client = TestClient(app, base_url="http://127.0.0.1:8765", client=("127.0.0.1", 50000))
+        monkeypatch.setattr(client_bridge, "request_terminal_approval", lambda lines: True)
 
         # Status & Sync
         st = client.get("/api/toss/status").json()
@@ -1396,6 +1397,7 @@ def test_toss_securities_local_bridge_dry_run_safety_and_relay(tmp_path: Path, m
                 "dry_run": False,
                 "confirm_live": True,
                 "halt_buy_on_sell_error": True,
+                "request_id": "halted-live-1",
                 "orders": sample_orders,
             },
         )
@@ -1409,7 +1411,7 @@ def test_toss_securities_local_bridge_dry_run_safety_and_relay(tmp_path: Path, m
         fail_sell_flag["enabled"] = False
         ok_live = client.post(
             "/api/toss/orders/execute",
-            json={"dry_run": False, "confirm_live": True, "orders": sample_orders},
+            json={"dry_run": False, "confirm_live": True, "request_id": "normal-live-1", "orders": sample_orders},
         )
         assert ok_live.status_code == 200
         ok_body = ok_live.json()

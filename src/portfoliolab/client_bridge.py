@@ -6,13 +6,17 @@ to generate portfolios using the visitor's own local `gemini` or `claude` CLI:
   1) Localhost HTTP bridge (`http://127.0.0.1:8766`) with CORS + Private Network Access headers
      for automatic zero-code detection on the same PC.
   2) Outbound HTTPS long-poll pairing relay to the deployed server (`--server https://...`)
-     so Safari and strict browsers work seamlessly via a 6-char code.
+     so Safari and strict browsers work seamlessly via a pairing code.
+
+Orders are never sent on the strength of a web request alone: each one is confirmed in this PC's terminal.
 """
 
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
+import math
 import os
 import platform
 import re
@@ -33,6 +37,104 @@ from pathlib import Path
 DEFAULT_SERVER_URL = "__PORTFOLIOLAB_SERVER_URL__"
 DEFAULT_LOCAL_PORT = 8766
 DEFAULT_TOSS_BASE_URL = "https://openapi.tossinvest.com"
+APPROVAL_TIMEOUT_SEC = 90.0
+DEFAULT_MAX_ORDER_KRW = 200_000_000
+# A web page may understate USD/KRW to slip under the limit, so never convert at less than this.
+MIN_LIMIT_FX_USDKRW = 1380.0
+
+_LOOPBACK_HOSTS = ("127.0.0.1", "localhost", "::1")
+_SAFE_MODEL_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
+_SYMBOL_RE = re.compile(r"[A-Z0-9][A-Z0-9.\-]{0,11}")
+_KR_SYMBOL_RE = re.compile(r"\d[0-9A-Z]{5}")
+_REQUEST_ID_RE = re.compile(r"[A-Za-z0-9_-]{8,64}")
+_APPROVAL_LOCK = threading.Lock()
+
+
+def is_loopback_host(host_header: str | None) -> bool:
+    """True when a Host header names this machine (a DNS-rebinding page sends its own domain instead)."""
+    try:
+        return (urllib.parse.urlsplit(f"//{host_header or ''}").hostname or "").lower() in _LOOPBACK_HOSTS
+    except ValueError:
+        return False
+
+
+def _printable(text: object, limit: int = 40) -> str:
+    """Drop control and bidi characters so web-supplied text cannot rewrite the terminal."""
+    return "".join(ch for ch in str(text) if ch.isprintable())[:limit]
+
+
+def _read_posix_answer(prompt: str, timeout: float) -> str:
+    import select
+    import termios
+
+    # Not stdin: with `curl ... | python3` stdin is the script itself.
+    fd = os.open("/dev/tty", os.O_RDWR | os.O_NOCTTY)
+    try:
+        if os.tcgetpgrp(fd) != os.getpgrp():
+            return ""  # running in the background: nobody is looking at this terminal
+        termios.tcflush(fd, termios.TCIFLUSH)  # ignore anything typed before the prompt
+        with os.fdopen(os.dup(fd), "w", encoding="utf-8") as tty_out:
+            tty_out.write(prompt)
+        deadline = time.monotonic() + timeout
+        answer = b""
+        while b"\n" not in answer:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or not select.select([fd], [], [], remaining)[0]:
+                return ""
+            chunk = os.read(fd, 256)
+            if not chunk:
+                return ""
+            answer += chunk
+        return answer.decode("utf-8", errors="ignore")
+    finally:
+        os.close(fd)
+
+
+def _read_windows_answer(prompt: str, timeout: float) -> str:
+    import msvcrt
+
+    with open("CONOUT$", "w", encoding="utf-8") as console:
+        while msvcrt.kbhit():
+            msvcrt.getwch()
+        console.write(prompt)
+        console.flush()
+        deadline = time.monotonic() + timeout
+        answer = ""
+        while time.monotonic() < deadline:
+            if not msvcrt.kbhit():
+                threading.Event().wait(0.05)
+                continue
+            ch = msvcrt.getwch()
+            if ch in "\r\n":
+                console.write("\n")
+                return answer
+            answer = answer[:-1] if ch == "\b" else answer + ch
+            console.write(ch)
+            console.flush()
+    return ""
+
+
+def request_terminal_approval(lines: list[str], timeout: float = APPROVAL_TIMEOUT_SEC) -> bool:
+    """Ask the person at this PC. No terminal, no answer in time, or another open prompt all mean no."""
+    if not _APPROVAL_LOCK.acquire(blocking=False):
+        return False
+    try:
+        body = "\n".join(f"  {line}" for line in lines)
+        prompt = f"\n🔐 토스증권 실계좌 요청 확인\n{body}\n승인하려면 {timeout:.0f}초 안에 yes 를 입력하고 Enter: "
+        read_answer = _read_windows_answer if os.name == "nt" else _read_posix_answer
+        return read_answer(prompt, timeout).strip().lower() == "yes"
+    except OSError:
+        return False
+    finally:
+        _APPROVAL_LOCK.release()
+
+
+def _require_approval(lines: list[str]) -> None:
+    if not request_terminal_approval(lines):
+        raise PermissionError(
+            "내 PC 터미널에서 승인되지 않아 전송하지 않았습니다. "
+            "PortfolioLab(브리지)을 실행한 터미널에서 yes 를 입력해 승인해 주세요."
+        )
 
 
 def find_node_binary() -> str | None:
@@ -269,6 +371,8 @@ def invoke_local_cli(
 ) -> dict:
     if not prompt or not prompt.strip():
         return {"ok": False, "error": "프롬프트가 비어 있습니다."}
+    if any(m and not _SAFE_MODEL_RE.fullmatch(m) for m in (gemini_model, claude_model)):
+        return {"ok": False, "error": "모델 이름에는 영문·숫자와 . _ - 만 쓸 수 있습니다."}
 
     if provider == "gemini":
         order = ["gemini"]
@@ -324,6 +428,7 @@ def init_toss_config_template(config_path: Path | None = None) -> Path:
             "client_id": "여기에_토스증권_OPEN_API_CLIENT_ID_입력",
             "client_secret": "여기에_토스증권_OPEN_API_CLIENT_SECRET_입력",
             "account_seq": None,
+            "max_order_krw": DEFAULT_MAX_ORDER_KRW,
         }
         target.write_text(json.dumps(template, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     if os.name != "nt":
@@ -372,6 +477,8 @@ def load_toss_credentials() -> dict:
             except ValueError:
                 pass
 
+    max_order_krw: object = os.environ.get("TOSS_MAX_ORDER_KRW", "").strip() or file_data.get("max_order_krw")
+
     base_url = (env_url or file_url or DEFAULT_TOSS_BASE_URL).rstrip("/")
     configured = bool(client_id and client_secret)
     source = "환경변수(TOSS_CLIENT_ID)" if (env_id and env_sec) else (str(cfg_path) if configured else "")
@@ -386,6 +493,7 @@ def load_toss_credentials() -> dict:
         "client_secret": client_secret,
         "client_id_hint": hint,
         "default_account_seq": account_seq,
+        "max_order_krw": DEFAULT_MAX_ORDER_KRW if max_order_krw is None else max_order_krw,
         "base_url": base_url,
         "source": source,
         "config_path": str(cfg_path),
@@ -414,7 +522,7 @@ def _parse_num(val: object, default: float = 0.0) -> float:
     if val is None:
         return default
     if isinstance(val, (int, float)):
-        return float(val)
+        return float(val) if math.isfinite(val) else default
     if isinstance(val, dict):
         for k in ("amount", "value", "cashBuyingPower", "buyingPower", "orderableAmount", "price"):
             if k in val:
@@ -424,9 +532,10 @@ def _parse_num(val: object, default: float = 0.0) -> float:
     if not s:
         return default
     try:
-        return float(s)
+        num = float(s)
     except ValueError:
         return default
+    return num if math.isfinite(num) else default
 
 
 def _normalize_toss_symbol(raw_sym: str) -> str:
@@ -467,6 +576,24 @@ def format_toss_limit_price(price: float, market: str, is_etf: bool = True) -> s
     return f"{price:.4f}"
 
 
+def _account_label(accounts: list[dict], seq: int) -> str:
+    return next((_printable(a["label"], 80) for a in accounts if a["account_seq"] == seq), f"#{seq}")
+
+
+def _approval_lines(account: str, prepared: list[dict], gross_krw: float, max_total_krw: float) -> list[str]:
+    lines = [f"계좌: {account}"]
+    for p in prepared:
+        side = "매도" if p["side"] == "SELL" else "매수"
+        price = (
+            f"지정가 {p['formatted_price']} {p['currency']}"
+            if p["formatted_price"]
+            else f"시장가 (웹이 보낸 참고가 {p['reference_price']:,.2f} {p['currency']}, 실제 체결가는 다를 수 있음)"
+        )
+        lines.append(f"{side} {p['symbol']} {p['name']} {p['quantity']}주 · {price}")
+    lines.append(f"합계 약 {gross_krw:,.0f}원 (내 PC 한도 {max_total_krw:,.0f}원)")
+    return lines
+
+
 class TossBrokerClient:
     """Standard-library Toss Securities Open API client running strictly on the user's PC."""
 
@@ -475,6 +602,9 @@ class TossBrokerClient:
         self._access_token: str = ""
         self._token_expires_at: float = 0.0
         self._cred_fingerprint: str = ""
+        self._live_lock = threading.Lock()
+        # request_id -> (order fingerprint, result); the result is None while the request is being processed
+        self._live_requests: dict[str, tuple[str, dict | None]] = {}
 
     def _get_token(self, creds: dict) -> str:
         if not creds["configured"]:
@@ -622,8 +752,9 @@ class TossBrokerClient:
         target_seq = requested_seq if requested_seq is not None else creds["default_account_seq"]
         if target_seq is not None:
             matched = next((a for a in accounts if a["account_seq"] == int(target_seq)), None)
-            if matched:
-                return matched["account_seq"], matched["mapped_account_type"], accounts
+            if not matched:
+                raise ValueError(f"요청한 계좌(#{target_seq})를 찾을 수 없습니다. 계좌를 다시 선택해 주세요.")
+            return matched["account_seq"], matched["mapped_account_type"], accounts
         first = accounts[0]
         return first["account_seq"], first["mapped_account_type"], accounts
 
@@ -740,10 +871,11 @@ class TossBrokerClient:
         if not oid:
             raise ValueError("취소할 주문 ID(order_id)가 비어 있습니다.")
         creds = load_toss_credentials()
-        seq, _, _ = self._resolve_account(creds, account_seq)
+        seq, _, accounts = self._resolve_account(creds, account_seq)
+        _require_approval([f"계좌: {_account_label(accounts, seq)}", f"주문 취소: {_printable(oid, 64)}"])
         res = self._api_request(
             creds,
-            f"/api/v1/orders/{urllib.parse.quote(oid)}/cancel",
+            f"/api/v1/orders/{urllib.parse.quote(oid, safe='')}/cancel",
             method="POST",
             account_seq=seq,
             payload={},
@@ -756,11 +888,22 @@ class TossBrokerClient:
         halt_on_sell_err = bool(req_data.get("halt_buy_on_sell_error", True))
         account_seq_req = req_data.get("account_seq")
         req_seq = int(account_seq_req) if account_seq_req is not None and str(account_seq_req).strip() != "" else None
-        fx_rate = max(1.0, float(_parse_num(req_data.get("fx_usdkrw"), 1380.0)))
-        max_total_krw = max(100_000.0, float(_parse_num(req_data.get("max_total_krw"), 200_000_000.0)))
+        request_id = str(req_data.get("request_id") or "").strip()
+        fx_rate = max(MIN_LIMIT_FX_USDKRW, _parse_num(req_data.get("fx_usdkrw"), MIN_LIMIT_FX_USDKRW))
+
+        # The limit lives on this PC; the web page may only ask for a lower one.
+        creds = load_toss_credentials()
+        max_total_krw = _parse_num(creds["max_order_krw"], 0.0)
+        if max_total_krw <= 0:
+            raise ValueError(f"주문 한도(max_order_krw) 설정이 올바르지 않습니다. '{creds['config_path']}'을 확인해 주세요.")
+        requested_limit = _parse_num(req_data.get("max_total_krw"), 0.0)
+        if requested_limit > 0:
+            max_total_krw = min(max_total_krw, requested_limit)
 
         if not dry_run and not confirm_live:
             raise ValueError("실전 주문 전송은 2단계 최종 승인(confirm_live=true)이 체크되어야만 실행됩니다.")
+        if not dry_run and not _REQUEST_ID_RE.fullmatch(request_id):
+            raise ValueError("실전 주문에는 중복 전송을 막는 요청 ID(request_id)가 필요합니다. 페이지를 새로고침해 주세요.")
 
         raw_orders = req_data.get("orders")
         if not isinstance(raw_orders, list) or not raw_orders:
@@ -780,24 +923,25 @@ class TossBrokerClient:
             order_type = str(item.get("order_type") or item.get("orderType") or "LIMIT").upper()
             qty_int = int(round(_parse_num(item.get("quantity"), 0.0)))
             raw_px = _parse_num(item.get("price"), 0.0)
-            is_kr = bool(re.fullmatch(r"\d{6}", sym)) or str(item.get("market") or "").upper() == "KR"
+            says_kr = str(item.get("market") or "").upper() == "KR"
+            is_kr = bool(re.fullmatch(r"\d{6}", sym)) or says_kr
             mkt = "KR" if is_kr else "US"
             cur = "KRW" if is_kr else "USD"
             is_etf = bool(item.get("is_etf", True))
 
-            if not sym:
-                raise ValueError(f"{idx}번째 주문의 종목코드(symbol)가 비어 있습니다.")
+            if not _SYMBOL_RE.fullmatch(sym) or (says_kr and not _KR_SYMBOL_RE.fullmatch(sym)):
+                raise ValueError(f"{idx}번째 주문의 종목코드(symbol)가 올바르지 않습니다.")
             if side not in ("SELL", "BUY"):
                 raise ValueError(f"{sym}: 매매 구분(side)은 BUY 또는 SELL이어야 합니다.")
             if order_type not in ("LIMIT", "MARKET"):
                 raise ValueError(f"{sym}: 주문 유형(orderType)은 LIMIT 또는 MARKET이어야 합니다.")
             if qty_int < 1:
                 raise ValueError(f"{sym}: 주문 수량은 1주 이상 정수여야 합니다.")
-            if order_type == "LIMIT" and raw_px <= 0:
-                raise ValueError(f"{sym}: 지정가(LIMIT) 주문은 0보다 큰 주문 단가가 필요합니다.")
+            if raw_px <= 0:
+                raise ValueError(f"{sym}: 0보다 큰 주문 단가(시장가는 한도 계산용 참고 가격)가 필요합니다.")
 
             formatted_px = format_toss_limit_price(raw_px, mkt, is_etf=is_etf) if order_type == "LIMIT" else None
-            eff_px = float(formatted_px) if formatted_px is not None else max(raw_px, 0.0)
+            eff_px = float(formatted_px) if formatted_px is not None else raw_px
             est_native = eff_px * qty_int
             est_krw = est_native if cur == "KRW" else est_native * fx_rate
             gross_krw += est_krw
@@ -807,7 +951,6 @@ class TossBrokerClient:
                 net_need_usd += est_native if side == "BUY" else -est_native
 
             toss_payload: dict[str, str] = {
-                "clientOrderId": f"plab-{int(time.time())}-{idx}-{uuid.uuid4().hex[:6]}",
                 "symbol": sym,
                 "side": side,
                 "orderType": order_type,
@@ -819,13 +962,14 @@ class TossBrokerClient:
             prepared.append(
                 {
                     "symbol": sym,
-                    "name": str(item.get("name") or sym),
+                    "name": _printable(item.get("name") or sym),
                     "market": mkt,
                     "currency": cur,
                     "side": side,
                     "order_type": order_type,
                     "quantity": qty_int,
                     "formatted_price": formatted_px,
+                    "reference_price": eff_px,
                     "est_amount_native": round(est_native, 2 if cur == "USD" else 0),
                     "toss_payload": toss_payload,
                 }
@@ -843,7 +987,12 @@ class TossBrokerClient:
         # SELL orders always precede BUY orders to free up buying power first
         prepared.sort(key=lambda x: (0 if x["side"] == "SELL" else 1, x["symbol"]))
 
-        creds = load_toss_credentials()
+        # Same request, same broker-side IDs: a retry after a timeout must not look like a new order.
+        fingerprint = json.dumps([req_seq, halt_on_sell_err, [p["toss_payload"] for p in prepared]], sort_keys=True)
+        seed = hashlib.sha256(f"{request_id or uuid.uuid4().hex}|{fingerprint}".encode()).hexdigest()[:16]
+        for order_no, p in enumerate(prepared, start=1):
+            p["toss_payload"]["clientOrderId"] = f"plab-{seed}-{order_no}"
+
         cash_note = ""
         resolved_seq: int | None = req_seq
 
@@ -868,6 +1017,8 @@ class TossBrokerClient:
                         if warnings_list
                         else f"토스 계좌(#{seq}) 인증 및 예수금 확인 통과 (매수가능 ₩{avail_krw:,.0f} / ${avail_usd:,.2f})"
                     )
+                except ValueError:
+                    raise
                 except Exception as exc:
                     cash_note = f"주문 규격 검증 완료 (실시간 계좌 대조 실패: {exc})"
             else:
@@ -906,8 +1057,38 @@ class TossBrokerClient:
             }
 
         # Live execution mode (`dry_run == False` and `confirm_live == True`)
-        seq, _, _ = self._resolve_account(creds, req_seq)
+        with self._live_lock:
+            known = self._live_requests.get(request_id)
+            if known is not None:
+                if known[0] != fingerprint:
+                    raise ValueError("이미 사용한 요청 ID입니다. 주문을 다시 확인하고 새로 전송해 주세요.")
+                if known[1] is None:
+                    raise RuntimeError("같은 주문을 이미 처리하고 있습니다. 내 PC 터미널과 주문 내역을 확인해 주세요.")
+                return known[1]
+            self._live_requests[request_id] = (fingerprint, None)
+        try:
+            result = self._submit_live_orders(creds, req_seq, prepared, halt_on_sell_err, gross_krw, max_total_krw)
+        except BaseException:
+            # Raised only before the first order goes out, so the same request may be tried again.
+            with self._live_lock:
+                self._live_requests.pop(request_id, None)
+            raise
+        with self._live_lock:
+            self._live_requests[request_id] = (fingerprint, result)
+        return result
+
+    def _submit_live_orders(
+        self,
+        creds: dict,
+        req_seq: int | None,
+        prepared: list[dict],
+        halt_on_sell_err: bool,
+        gross_krw: float,
+        max_total_krw: float,
+    ) -> dict:
+        seq, _, accounts = self._resolve_account(creds, req_seq)
         resolved_seq = seq
+        _require_approval(_approval_lines(_account_label(accounts, seq), prepared, gross_krw, max_total_krw))
         results = []
         sell_failed = False
         submitted_count = 0
@@ -971,6 +1152,9 @@ class TossBrokerClient:
                     }
                 )
             except Exception as exc:
+                message = str(exc)
+                if not isinstance(exc, RuntimeError):  # no HTTP answer: the order may have been accepted
+                    message = f"응답을 받지 못했습니다({exc}). 접수됐을 수 있으니 다시 보내기 전에 주문 내역을 확인하세요."
                 failed_count += 1
                 if p["side"] == "SELL":
                     sell_failed = True
@@ -987,7 +1171,7 @@ class TossBrokerClient:
                         "status": "FAILED",
                         "order_id": "",
                         "client_order_id": p["toss_payload"]["clientOrderId"],
-                        "message": str(exc),
+                        "message": message,
                         "toss_payload": p["toss_payload"],
                     }
                 )
@@ -1060,11 +1244,21 @@ class BridgeState:
             return False
         parsed = urllib.parse.urlsplit(norm)
         host = (parsed.hostname or "").lower()
-        if host in ("127.0.0.1", "localhost", "::1"):
+        if host in _LOOPBACK_HOSTS:
             return True
         if norm in self.allowed_origins:
             return True
         return False
+
+
+def build_bridge_state(server: str, allow_origins: list[str], allow_any_origin: bool, no_relay: bool) -> BridgeState:
+    """Only localhost, the paired server, and origins named on the command line may call the local port."""
+    server_origin = _normalize_origin(server)
+    return BridgeState(
+        server_url="" if no_relay else server_origin,
+        allowed_origins={server_origin, *(_normalize_origin(o) for o in allow_origins)},
+        allow_any_origin=allow_any_origin,
+    )
 
 
 def make_http_handler(state: BridgeState) -> type[BaseHTTPRequestHandler]:
@@ -1083,6 +1277,16 @@ def make_http_handler(state: BridgeState) -> type[BaseHTTPRequestHandler]:
             self.send_header("Vary", "Origin")
             return True
 
+        def _refuse_foreign_request(self) -> bool:
+            if not is_loopback_host(self.headers.get("Host")):
+                self._write_json(403, {"ok": False, "error": "허용되지 않은 Host입니다."})
+                return True
+            origin = self.headers.get("Origin")
+            if origin and not state.is_origin_allowed(origin):
+                self._write_json(403, {"ok": False, "error": "허용되지 않은 Origin입니다."})
+                return True
+            return False
+
         def _write_json(self, status: int, payload: dict) -> None:
             body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
             self.send_response(status)
@@ -1093,19 +1297,14 @@ def make_http_handler(state: BridgeState) -> type[BaseHTTPRequestHandler]:
             self.wfile.write(body)
 
         def do_OPTIONS(self) -> None:
-            origin = self.headers.get("Origin")
-            if origin and not state.is_origin_allowed(origin):
-                self.send_response(403)
-                self.end_headers()
+            if self._refuse_foreign_request():
                 return
             self.send_response(204)
             self._send_cors_headers()
             self.end_headers()
 
         def do_GET(self) -> None:
-            origin = self.headers.get("Origin")
-            if origin and not state.is_origin_allowed(origin):
-                self._write_json(403, {"ok": False, "error": "허용되지 않은 Origin입니다."})
+            if self._refuse_foreign_request():
                 return
 
             if self.path.startswith("/health"):
@@ -1130,9 +1329,7 @@ def make_http_handler(state: BridgeState) -> type[BaseHTTPRequestHandler]:
             self._write_json(404, {"ok": False, "error": "Not found"})
 
         def do_POST(self) -> None:
-            origin = self.headers.get("Origin")
-            if origin and not state.is_origin_allowed(origin):
-                self._write_json(403, {"ok": False, "error": "허용되지 않은 Origin입니다."})
+            if self._refuse_foreign_request():
                 return
 
             try:
@@ -1375,7 +1572,7 @@ def run_bridge_cli(argv: list[str] | None = None) -> None:
         default=int(os.environ.get("PORTFOLIOLAB_BRIDGE_PORT", str(DEFAULT_LOCAL_PORT))),
         help=f"로컬 브라우저 자동 감지용 포트 (기본값: {DEFAULT_LOCAL_PORT})",
     )
-    parser.add_argument("--code", default="", help="재사용할 6자리 페어링 코드 (선택)")
+    parser.add_argument("--code", default="", help="재사용할 페어링 코드 (10자리 이상) (선택)")
     parser.add_argument("--no-relay", action="store_true", help="서버 페어링 없이 127.0.0.1 로컬 포트만 열기")
     parser.add_argument(
         "--allow-origin",
@@ -1405,18 +1602,7 @@ def run_bridge_cli(argv: list[str] | None = None) -> None:
         print("=" * 64, flush=True)
         return
 
-    server_origin = _normalize_origin(args.server)
-    allowed_origins = {_normalize_origin(o) for o in args.allow_origin if _normalize_origin(o)}
-    if server_origin:
-        allowed_origins.add(server_origin)
-
-    # If run standalone without --server, allow HTTPS origins so downloaded bridge.py still works
-    allow_any = args.allow_any_origin or (not server_origin and not allowed_origins)
-    state = BridgeState(
-        server_url=server_origin if not args.no_relay else "",
-        allowed_origins=allowed_origins,
-        allow_any_origin=allow_any,
-    )
+    state = build_bridge_state(args.server, args.allow_origin, args.allow_any_origin, args.no_relay)
 
     info = detect_local_clis()
     gem = info["ai_providers"]["gemini"]
@@ -1439,6 +1625,9 @@ def run_bridge_cli(argv: list[str] | None = None) -> None:
         f"• 토스증권  : {'키 설정됨 (' + toss_st['source'] + ')' if toss_st['configured'] else '미설정 (' + toss_st['config_path'] + ')'}",
         flush=True,
     )
+
+    if toss_st["configured"]:
+        print("• 실주문    : 주문·취소마다 이 터미널에서 yes 를 입력해야 전송됩니다.", flush=True)
 
     httpd: ThreadingHTTPServer | None = None
     bound_port = args.port
