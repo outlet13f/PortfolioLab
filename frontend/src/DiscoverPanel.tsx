@@ -45,6 +45,7 @@ const RISK_LABEL: Record<string, string> = {
 interface DiscoverPanelProps {
   profile: InvestorProfile;
   holdings: HoldingItem[];
+  savedPortfolios: PortfolioRecord[];
   onUpdateProfile: (next: InvestorProfile) => void;
   onOpenInEditor: (rec: PortfolioRecord) => void;
   onOpenInSimulation: (rec: PortfolioRecord) => void;
@@ -67,6 +68,7 @@ function toPortfolioRecord(item: DiscoverPortfolioItem): PortfolioRecord {
 export function DiscoverPanel({
   profile,
   holdings,
+  savedPortfolios,
   onUpdateProfile,
   onOpenInEditor,
   onOpenInSimulation,
@@ -101,6 +103,7 @@ export function DiscoverPanel({
           sort_by: sortBy,
           profile,
           holdings,
+          saved_portfolios: savedPortfolios,
         })
         .then(setData)
         .catch(() => {})
@@ -108,7 +111,7 @@ export function DiscoverPanel({
     }, 120);
     return () => clearTimeout(timer);
     // evidenceCount: re-score once backtested MDDs arrive (the server matches on them instead of estimates)
-  }, [query, marketFilter, accountFilter, riskFilter, goalFilter, sourceFilter, sortBy, profile, holdings, evidenceCount]);
+  }, [query, marketFilter, accountFilter, riskFilter, goalFilter, sourceFilter, sortBy, profile, holdings, savedPortfolios, evidenceCount]);
 
   const renderCard = (item: DiscoverPortfolioItem, highlightTopRank?: number) => {
     const rec = toPortfolioRecord(item);

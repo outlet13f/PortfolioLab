@@ -211,7 +211,7 @@ def test_ai_design_rule_engine_and_cli_helpers(tmp_path: Path) -> None:
 
 def test_portfolio_crud_and_exports(tmp_path: Path) -> None:
     app = create_app(db_path=tmp_path / "test.db")
-    client = TestClient(app)
+    client = TestClient(app, base_url="http://127.0.0.1:8765", client=("127.0.0.1", 50000))
     _seed_synthetic_market(client)
 
     presets = client.get("/api/presets").json()
@@ -412,8 +412,7 @@ def test_drawdown_path_holding_periods_and_measured_matching(tmp_path: Path) -> 
     assert lookup["all-weather-us"][0] == 23.7
     assert lookup["kr-k-allweather"][:2] == (10.0, "ESTIMATE")
 
-    app = create_app(db_path=tmp_path / "test.db")
-    discovery = PortfolioDiscoveryService(app.state.storage, mdd_lookup=svc.matching_mdd)
+    discovery = PortfolioDiscoveryService(mdd_lookup=svc.matching_mdd)
     req = DiscoverRequest(profile=InvestorProfile(max_drawdown_limit=15.0, risk_tolerance="CONSERVATIVE"))
     items = {i.key: i for i in discovery.discover(req).results}
     aw = items["preset:all-weather-us"]
@@ -1014,7 +1013,7 @@ def test_saved_portfolios_export_and_import_modes(tmp_path: Path) -> None:
     import json
 
     app = create_app(db_path=tmp_path / "test.db")
-    client = TestClient(app)
+    client = TestClient(app, base_url="http://127.0.0.1:8765", client=("127.0.0.1", 50000))
 
     client.post(
         "/api/portfolios",

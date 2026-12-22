@@ -14,7 +14,6 @@ from portfoliolab.models import (
     InvestorProfile,
     PortfolioRecord,
 )
-from portfoliolab.storage import Storage
 
 EQUITY_CLASSES = {"US_EQUITY", "KR_EQUITY", "GLOBAL_EQUITY", "REIT"}
 SAFE_BOND_CASH_CLASSES = {"BOND", "CASH_SHORT"}
@@ -189,12 +188,13 @@ MddLookup = Callable[[], dict[str, tuple[float, str, float]]]
 
 
 class PortfolioDiscoveryService:
-    def __init__(self, storage: Storage, mdd_lookup: MddLookup | None = None) -> None:
-        self.storage = storage
+    def __init__(self, mdd_lookup: MddLookup | None = None) -> None:
         # Preset key -> (backtested MDD %, MEASURED|EXTENDED, years); falls back to the hand-set estimate.
         self.mdd_lookup = mdd_lookup
 
-    def _build_all_items(self, profile: InvestorProfile, holdings: list[HoldingItem]) -> list[DiscoverPortfolioItem]:
+    def _build_all_items(
+        self, profile: InvestorProfile, holdings: list[HoldingItem], saved: list[PortfolioRecord]
+    ) -> list[DiscoverPortfolioItem]:
         items: list[DiscoverPortfolioItem] = []
         measured = self.mdd_lookup() if self.mdd_lookup else {}
 
@@ -233,7 +233,7 @@ class PortfolioDiscoveryService:
             items.append(card)
 
         # 2. User's Saved Portfolios
-        for sp in self.storage.list_portfolios():
+        for sp in saved:
             items.append(self._saved_to_discover_item(sp, profile, holdings))
 
         return items
@@ -280,7 +280,7 @@ class PortfolioDiscoveryService:
         return card
 
     def discover(self, req: DiscoverRequest) -> DiscoverResponse:
-        all_items = self._build_all_items(req.profile, req.holdings)
+        all_items = self._build_all_items(req.profile, req.holdings, req.saved_portfolios)
 
         def _match_sort_key(x: DiscoverPortfolioItem) -> tuple:
             exact_risk = 1 if x.risk_level == req.profile.risk_tolerance else 0

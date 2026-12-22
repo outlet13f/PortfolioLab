@@ -38,6 +38,7 @@ import {
   Wallet,
 } from 'lucide-react';
 import { api } from './api';
+import { userData, type StorageMode } from './userData';
 import { ClientCliModal, useDialogLightDismiss } from './ClientCliModal';
 import { DiscoverPanel } from './DiscoverPanel';
 import { PresetEvidencePanel } from './PresetEvidence';
@@ -246,6 +247,7 @@ export default function App() {
   const [presetEvidence, setPresetEvidence] = useState<PresetEvidence[]>([]);
   const [evidenceLoading, setEvidenceLoading] = useState(true);
   const [savedPortfolios, setSavedPortfolios] = useState<PortfolioRecord[]>([]);
+  const [storageMode, setStorageMode] = useState<StorageMode | null>(null);
   const [reportMarkdown, setReportMarkdown] = useState('');
   const [reportHtml, setReportHtml] = useState('');
   const reportFrameRef = useRef<HTMLIFrameElement | null>(null);
@@ -343,8 +345,11 @@ export default function App() {
   useEffect(() => {
     api.getHealth().then(setHealth).catch(() => {});
     api.getPresets().then(setPresets).catch(() => {});
-    api.listPortfolios().then(setSavedPortfolios).catch(() => {});
-    api.getHoldings().then(setHoldings).catch(() => {});
+    const showLoadError = (err: unknown) =>
+      setStatusMsg({ type: 'error', text: err instanceof Error ? err.message : '저장된 데이터를 불러오지 못했습니다.' });
+    userData.mode().then(setStorageMode).catch(() => {});
+    userData.listPortfolios().then(setSavedPortfolios).catch(showLoadError);
+    userData.getHoldings().then(setHoldings).catch(showLoadError);
 
     void api.probeLocalhostBridge().then((detected) => {
       if (detected) setLocalBridge(detected);
@@ -651,7 +656,7 @@ export default function App() {
 
   const handleSavePortfolio = async () => {
     try {
-      const saved = await api.savePortfolio({
+      const saved = await userData.savePortfolio({
         id: portfolioId,
         name: portfolioName,
         description: portfolioDesc,
@@ -662,9 +667,9 @@ export default function App() {
         profile,
       });
       setPortfolioId(saved.id ?? null);
-      const list = await api.listPortfolios();
+      const list = await userData.listPortfolios();
       setSavedPortfolios(list);
-      setStatusMsg({ type: 'info', text: `'${saved.name}' 포트폴리오가 로컬 DB에 저장되었습니다.` });
+      setStatusMsg({ type: 'info', text: `'${saved.name}' 포트폴리오가 ${storageMode === 'browser' ? '이 브라우저' : '로컬 DB'}에 저장되었습니다.` });
     } catch (err) {
       setStatusMsg({ type: 'error', text: err instanceof Error ? err.message : '저장 실패' });
     }
@@ -897,7 +902,7 @@ export default function App() {
     setRebLoading(true);
     setStatusMsg(null);
     try {
-      const saved = await api.saveHoldings(holdings);
+      const saved = await userData.saveHoldings(holdings);
       setHoldings(saved);
       const reb = await api.calculateRebalance({
         allocations,
@@ -933,7 +938,7 @@ export default function App() {
       if (additionalCashInBase !== null) {
         setAdditionalCash(additionalCashInBase);
       }
-      const saved = await api.saveHoldings(syncedHoldings);
+      const saved = await userData.saveHoldings(syncedHoldings);
       setHoldings(saved);
       const reb = await api.calculateRebalance({
         allocations,
@@ -956,7 +961,7 @@ export default function App() {
     if (!file) return;
     setRebLoading(true);
     try {
-      const uploaded = await api.uploadHoldingsCsv(file);
+      const uploaded = await userData.uploadHoldingsCsv(file);
       setHoldings(uploaded);
       const reb = await api.calculateRebalance({
         allocations,
@@ -1121,13 +1126,13 @@ export default function App() {
 
   const handleClonePortfolioToSaved = async (rec: PortfolioRecord) => {
     try {
-      const saved = await api.savePortfolio({
+      const saved = await userData.savePortfolio({
         ...rec,
         id: null,
         name: `${rec.name} (내 보관함)`,
         profile,
       });
-      setSavedPortfolios(await api.listPortfolios());
+      setSavedPortfolios(await userData.listPortfolios());
       setStatusMsg({ type: 'info', text: `'${saved.name}' 포트폴리오가 내 목록에 복제·저장되었습니다.` });
     } catch (err) {
       setStatusMsg({ type: 'error', text: err instanceof Error ? err.message : '복제 저장 실패' });
@@ -1277,6 +1282,7 @@ export default function App() {
           <DiscoverPanel
             profile={profile}
             holdings={holdings}
+            savedPortfolios={savedPortfolios}
             onUpdateProfile={setProfile}
             onOpenInEditor={loadPortfolioRecord}
             onOpenInSimulation={handleOpenRecordInSimulation}
@@ -3088,14 +3094,15 @@ export default function App() {
       <SavedPortfoliosModal
         dialogRef={savedDialogRef}
         savedPortfolios={savedPortfolios}
+        storedInBrowser={storageMode === 'browser'}
         onLoadPortfolio={loadPortfolioRecord}
         onSimulatePortfolio={(id) => jumpToSimulateTarget(`saved:${id}`)}
         onDeletePortfolio={async (id) => {
-          await api.deletePortfolio(id);
-          setSavedPortfolios(await api.listPortfolios());
+          await userData.deletePortfolio(id);
+          setSavedPortfolios(await userData.listPortfolios());
         }}
         onImportPortfolios={async (rawJson: string, mode: PortfolioImportMode) => {
-          const res = await api.importPortfolios({ raw_json: rawJson, mode });
+          const res = await userData.importPortfolios(rawJson, mode);
           setSavedPortfolios(res.portfolios);
           setStatusMsg({
             type: 'info',

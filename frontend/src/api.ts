@@ -121,11 +121,14 @@ export const api = {
     sort_by: 'MATCH' | 'DIVIDEND' | 'LOW_RISK' | 'EQUITY_HIGH';
     profile: InvestorProfile;
     holdings: HoldingItem[];
+    saved_portfolios: PortfolioRecord[];
   }) =>
     requestJson<DiscoverResponse>('/api/portfolios/discover', {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
+
+  getStorageMode: () => requestJson<{ mode: 'server' | 'browser' }>('/api/storage-mode').then((res) => res.mode),
 
   listPortfolios: () => requestJson<PortfolioRecord[]>('/api/portfolios'),
 
@@ -139,6 +142,12 @@ export const api = {
     requestJson<PortfolioImportResponse>('/api/portfolios/import', {
       method: 'POST',
       body: JSON.stringify(payload),
+    }),
+
+  parsePortfolios: (raw_json: string) =>
+    requestJson<PortfolioRecord[]>('/api/portfolios/parse', {
+      method: 'POST',
+      body: JSON.stringify({ raw_json }),
     }),
 
   savePortfolio: (record: PortfolioRecord) =>
@@ -158,10 +167,16 @@ export const api = {
       body: JSON.stringify(items),
     }),
 
-  uploadHoldingsCsv: async (file: File): Promise<HoldingItem[]> => {
+  priceHoldings: (items: HoldingItem[]) =>
+    requestJson<HoldingItem[]>('/api/holdings/price', {
+      method: 'POST',
+      body: JSON.stringify(items),
+    }),
+
+  uploadHoldingsCsv: async (file: File, save: boolean): Promise<HoldingItem[]> => {
     const fd = new FormData();
     fd.append('file', file);
-    const res = await fetch('/api/holdings/upload-csv?save=true', {
+    const res = await fetch(`/api/holdings/upload-csv?save=${save}`, {
       method: 'POST',
       body: fd,
     });

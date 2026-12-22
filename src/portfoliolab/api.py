@@ -7,14 +7,14 @@ from collections.abc import Awaitable, Callable
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from fastapi import FastAPI, File, Header, HTTPException, Query, Request, UploadFile
+from fastapi import Depends, FastAPI, File, Header, HTTPException, Query, Request, UploadFile
 from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from portfoliolab.ai_advisor import AIAdvisorService, get_cli_availability
 from portfoliolab.bridge_hub import CLIBridgeHub
-from portfoliolab.catalog import get_presets
+from portfoliolab.catalog import get_presets, infer_instrument
 from portfoliolab.client_bridge import APPROVAL_TIMEOUT_SEC, get_toss_status, handle_toss_action, is_loopback_host
 from portfoliolab.discovery import PortfolioDiscoveryService
 from portfoliolab.evidence import PresetEvidenceService
@@ -75,10 +75,21 @@ def _is_cross_site(request: Request) -> bool:
     return not origin.startswith(("http://", "https://")) or urlsplit(origin).netloc not in own_hosts
 
 
-def _require_this_machine(request: Request) -> None:
-    """The Toss keys on this machine are for its own user: refuse remote clients and DNS-rebinding pages."""
+def _is_this_machine(request: Request) -> bool:
+    """True for this machine's own user: neither a remote client nor a DNS-rebinding page."""
     peer = request.client.host if request.client else ""
-    if peer not in ("127.0.0.1", "::1") or not is_loopback_host(request.headers.get("host")):
+    return peer in ("127.0.0.1", "::1") and is_loopback_host(request.headers.get("host"))
+
+
+def _require_local_storage(request: Request) -> None:
+    """There are no accounts, so data saved on a deployed server would be shared by every visitor."""
+    if not _is_this_machine(request):
+        raise HTTPException(status_code=403, detail="이 서버는 개인 데이터를 저장하지 않습니다. 페이지를 새로고침하면 이 브라우저에 저장됩니다.")
+
+
+def _require_this_machine(request: Request) -> None:
+    """The Toss keys on this machine are for its own user."""
+    if not _is_this_machine(request):
         raise HTTPException(status_code=403, detail="토스증권 기능은 이 PC에서 localhost로 접속했을 때만 쓸 수 있습니다. 내 PC 브리지를 연결해 주세요.")
 
 
@@ -105,7 +116,7 @@ def create_app(db_path: Path | str | None = None) -> FastAPI:
     advisor = AIAdvisorService(quant=quant)
     bridge_hub = CLIBridgeHub()
     evidence = PresetEvidenceService(market=market)
-    discovery = PortfolioDiscoveryService(storage=storage, mdd_lookup=evidence.matching_mdd)
+    discovery = PortfolioDiscoveryService(mdd_lookup=evidence.matching_mdd)
 
     app = FastAPI(
         title="PortfolioLab API",
@@ -160,15 +171,30 @@ def create_app(db_path: Path | str | None = None) -> FastAPI:
     def discover_portfolios(req: DiscoverRequest) -> DiscoverResponse:
         return discovery.discover(req)
 
-    @app.get("/api/portfolios", response_model=list[PortfolioRecord])
+    local_storage = [Depends(_require_local_storage)]
+
+    @app.get("/api/storage-mode")
+    def storage_mode(request: Request) -> dict[str, str]:
+        """Where the page keeps portfolios and holdings: this machine's database, or the visitor's own browser."""
+        return {"mode": "server" if _is_this_machine(request) else "browser"}
+
+    @app.post("/api/portfolios/parse", response_model=list[PortfolioRecord])
+    def parse_portfolios(req: PortfolioImportRequest) -> list[PortfolioRecord]:
+        """Validate a backup without storing it."""
+        try:
+            return storage.parse_portfolio_import_json(req.raw_json)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/api/portfolios", response_model=list[PortfolioRecord], dependencies=local_storage)
     def list_portfolios() -> list[PortfolioRecord]:
         return storage.list_portfolios()
 
-    @app.get("/api/portfolios/export", response_model=PortfolioBackupBundle)
+    @app.get("/api/portfolios/export", response_model=PortfolioBackupBundle, dependencies=local_storage)
     def export_portfolios() -> PortfolioBackupBundle:
         return storage.export_portfolios_bundle()
 
-    @app.post("/api/portfolios/import", response_model=PortfolioImportResponse)
+    @app.post("/api/portfolios/import", response_model=PortfolioImportResponse, dependencies=local_storage)
     def import_portfolios(req: PortfolioImportRequest) -> PortfolioImportResponse:
         try:
             records = (
@@ -180,20 +206,18 @@ def create_app(db_path: Path | str | None = None) -> FastAPI:
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-    @app.post("/api/portfolios", response_model=PortfolioRecord)
+    @app.post("/api/portfolios", response_model=PortfolioRecord, dependencies=local_storage)
     def save_portfolio(record: PortfolioRecord) -> PortfolioRecord:
         return storage.save_portfolio(record)
 
-    @app.delete("/api/portfolios/{portfolio_id}")
+    @app.delete("/api/portfolios/{portfolio_id}", dependencies=local_storage)
     def delete_portfolio(portfolio_id: int) -> dict[str, bool]:
         deleted = storage.delete_portfolio(portfolio_id)
         if not deleted:
             raise HTTPException(status_code=404, detail="포트폴리오를 찾을 수 없습니다.")
         return {"deleted": True}
 
-    @app.get("/api/holdings", response_model=list[HoldingItem])
-    def get_holdings() -> list[HoldingItem]:
-        items = storage.list_holdings()
+    def _with_prices(items: list[HoldingItem]) -> list[HoldingItem]:
         for item in items:
             try:
                 item.current_price = round(market.get_latest_price(item.ticker), 2)
@@ -201,32 +225,36 @@ def create_app(db_path: Path | str | None = None) -> FastAPI:
                 item.current_price = item.avg_cost
         return items
 
-    @app.put("/api/holdings", response_model=list[HoldingItem])
+    @app.get("/api/holdings", response_model=list[HoldingItem], dependencies=local_storage)
+    def get_holdings() -> list[HoldingItem]:
+        return _with_prices(storage.list_holdings())
+
+    @app.post("/api/holdings/price", response_model=list[HoldingItem])
+    def price_holdings(items: list[HoldingItem]) -> list[HoldingItem]:
+        """Normalize and price holdings kept in the visitor's browser, without storing them."""
+        priced: list[HoldingItem] = []
+        for item in items:
+            if item.quantity > 0:
+                info = infer_instrument(item.ticker, item.name)
+                update = {"ticker": info.ticker, "name": item.name or info.name, "market": info.market, "currency": info.currency}
+                priced.append(item.model_copy(update=update))
+        return _with_prices(priced)
+
+    @app.put("/api/holdings", response_model=list[HoldingItem], dependencies=local_storage)
     def update_holdings(items: list[HoldingItem]) -> list[HoldingItem]:
-        saved = storage.replace_holdings(items)
-        for item in saved:
-            try:
-                item.current_price = round(market.get_latest_price(item.ticker), 2)
-            except Exception:
-                item.current_price = item.avg_cost
-        return saved
+        return _with_prices(storage.replace_holdings(items))
 
     @app.post("/api/holdings/upload-csv", response_model=list[HoldingItem])
-    async def upload_holdings_csv(file: UploadFile = File(...), save: bool = True) -> list[HoldingItem]:
+    async def upload_holdings_csv(request: Request, file: UploadFile = File(...), save: bool = True) -> list[HoldingItem]:
         raw = await file.read()
         try:
             parsed = parse_holdings_csv(raw)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-        if save:
+        if save and _is_this_machine(request):
             parsed = storage.replace_holdings(parsed)
-        for item in parsed:
-            try:
-                item.current_price = round(market.get_latest_price(item.ticker), 2)
-            except Exception:
-                item.current_price = item.avg_cost
-        return parsed
+        return _with_prices(parsed)
 
     @app.post("/api/backtest", response_model=BacktestResponse)
     def run_backtest(req: BacktestRequest) -> BacktestResponse:

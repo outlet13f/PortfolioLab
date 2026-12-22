@@ -35,6 +35,8 @@ function downloadJsonBlob(filename: string, data: unknown) {
 export interface SavedPortfoliosModalProps {
   dialogRef: React.RefObject<HTMLDialogElement>;
   savedPortfolios: PortfolioRecord[];
+  /** Deployed site: the list lives only in this browser */
+  storedInBrowser: boolean;
   onLoadPortfolio: (record: PortfolioRecord) => void;
   onSimulatePortfolio: (id: number) => void;
   onDeletePortfolio: (id: number) => Promise<void>;
@@ -44,6 +46,7 @@ export interface SavedPortfoliosModalProps {
 export function SavedPortfoliosModal({
   dialogRef,
   savedPortfolios,
+  storedInBrowser,
   onLoadPortfolio,
   onSimulatePortfolio,
   onDeletePortfolio,
@@ -212,6 +215,13 @@ export function SavedPortfoliosModal({
             확인
           </button>
         </div>
+      )}
+
+      {storedInBrowser && (
+        <p style={{ color: 'var(--text-muted)', fontSize: '0.85rem', margin: '0 0 0.85rem' }}>
+          저장 목록과 보유 종목은 서버가 아니라 <strong>이 브라우저에만</strong> 저장됩니다. 사이트 데이터를 지우면 함께 사라지고 다른
+          기기에서는 보이지 않으니, 필요하면 &lsquo;전체 내보내기&rsquo;로 백업하세요.
+        </p>
       )}
 
       {/* Saved Portfolio List */}

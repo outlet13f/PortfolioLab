@@ -476,6 +476,7 @@ class DiscoverRequest(BaseModel):
     sort_by: Literal["MATCH", "DIVIDEND", "LOW_RISK", "EQUITY_HIGH"] = "MATCH"
     profile: InvestorProfile = Field(default_factory=InvestorProfile)
     holdings: list[HoldingItem] = Field(default_factory=list)
+    saved_portfolios: list[PortfolioRecord] = Field(default_factory=list, description="The user's own list; the server keeps none")
 
 
 class DiscoverPortfolioItem(BaseModel):

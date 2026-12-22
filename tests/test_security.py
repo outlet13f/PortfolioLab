@@ -20,6 +20,7 @@ from fastapi.testclient import TestClient
 from portfoliolab import client_bridge
 from portfoliolab.api import create_app
 from portfoliolab.bridge_hub import CLIBridgeHub
+from portfoliolab.models import HoldingItem, PortfolioRecord
 
 SRC_DIR = Path(client_bridge.__file__).resolve().parents[1]
 EVIL = "https://evil.example"
@@ -529,3 +530,91 @@ def test_compressed_toss_error_reason_is_shown(gzip_toss: type[GzipToss]) -> Non
 def test_token_403_shows_the_reason_toss_gave(gzip_toss: type[GzipToss]) -> None:
     gzip_toss.denied = True
     assert "IP address not allowed" in client_bridge.handle_toss_action("toss_sync", {})["error"]
+
+
+# --- 7. Visitors of a deployed server never share saved data ---
+
+PORTFOLIO = {"name": "내 노후 자금", "allocations": [{"ticker": "360750", "weight": 100}]}
+HOLDING = {"ticker": "360750", "quantity": 12, "avg_cost": 15000}
+
+
+@pytest.fixture
+def visitor(tmp_path: Path) -> TestClient:
+    """A browser on the internet, using the deployed site."""
+    client = local_client(tmp_path, host="lab.example.com", peer="203.0.113.9")
+    app = client.app
+    app.state.market.get_latest_price = lambda ticker: 18_000.0
+    # Data somehow already on the server (e.g. saved by an older version)
+    app.state.storage.save_portfolio(other_visitors_portfolio())
+    app.state.storage.replace_holdings([HoldingItem(**HOLDING)])
+    return client
+
+
+def other_visitors_portfolio() -> PortfolioRecord:
+    return PortfolioRecord(**{**PORTFOLIO, "name": "다른 방문자의 비밀"})
+
+
+@pytest.mark.parametrize(
+    ("method", "path", "body"),
+    [
+        ("GET", "/api/portfolios", None),
+        ("GET", "/api/portfolios/export", None),
+        ("POST", "/api/portfolios", PORTFOLIO),
+        ("POST", "/api/portfolios/import", {"mode": "replace", "portfolios": [PORTFOLIO]}),
+        ("DELETE", "/api/portfolios/1", None),
+        ("GET", "/api/holdings", None),
+        ("PUT", "/api/holdings", []),
+    ],
+)
+def test_visitor_cannot_reach_data_stored_on_the_server(visitor: TestClient, method: str, path: str, body: object) -> None:
+    res = visitor.request(method, path, json=body)
+    assert res.status_code == 403
+    assert "비밀" not in res.text
+    storage = visitor.app.state.storage
+    assert [p.name for p in storage.list_portfolios()] == ["다른 방문자의 비밀"]
+    assert len(storage.list_holdings()) == 1
+
+
+@pytest.mark.parametrize("save", ["true", "false"])
+def test_visitor_csv_is_parsed_but_never_stored(visitor: TestClient, save: str) -> None:
+    files = {"file": ("h.csv", "ticker,quantity\nSPY,3\n")}
+    res = visitor.post(f"/api/holdings/upload-csv?save={save}", files=files)
+    assert res.status_code == 200 and [h["ticker"] for h in res.json()] == ["SPY"]
+    assert [h.ticker for h in visitor.app.state.storage.list_holdings()] == ["360750"]
+
+
+def test_visitor_holdings_are_priced_without_being_stored(visitor: TestClient) -> None:
+    res = visitor.post("/api/holdings/price", json=[{"ticker": "360750.KS", "quantity": 5}, {"ticker": "SPY", "quantity": 0}])
+    assert res.status_code == 200
+    assert [(h["ticker"], h["market"], h["quantity"], h["current_price"]) for h in res.json()] == [("360750", "KR", 5, 18_000)]
+    assert visitor.app.state.storage.list_holdings()[0].quantity == 12
+
+
+def test_visitor_backup_is_validated_without_being_stored(visitor: TestClient) -> None:
+    res = visitor.post("/api/portfolios/parse", json={"raw_json": json.dumps([PORTFOLIO])})
+    assert res.status_code == 200 and [p["name"] for p in res.json()] == ["내 노후 자금"]
+    assert visitor.post("/api/portfolios/parse", json={"raw_json": "{"}).status_code == 400
+    assert len(visitor.app.state.storage.list_portfolios()) == 1
+
+
+def test_visitor_search_covers_only_their_own_portfolios(visitor: TestClient) -> None:
+    body = {"source_filter": "SAVED", "saved_portfolios": [{**PORTFOLIO, "id": 7}]}
+    found = visitor.post("/api/portfolios/discover", json=body).json()["results"]
+    assert [(i["name"], i["saved_id"]) for i in found] == [("내 노후 자금", 7)]
+    assert visitor.post("/api/portfolios/discover", json={"source_filter": "SAVED"}).json()["results"] == []
+
+
+def test_storage_mode_tells_the_page_where_to_save(tmp_path: Path, visitor: TestClient) -> None:
+    assert visitor.get("/api/storage-mode").json() == {"mode": "browser"}
+    assert local_client(tmp_path).get("/api/storage-mode").json() == {"mode": "server"}
+    rebound = local_client(tmp_path, host="rebind.evil.example:8765")
+    assert rebound.get("/api/storage-mode").json() == {"mode": "browser"}
+
+
+def test_local_dashboard_still_saves_on_this_machine(tmp_path: Path) -> None:
+    client = local_client(tmp_path)
+    client.app.state.market.get_latest_price = lambda ticker: 18_000.0
+    assert client.post("/api/portfolios", json=PORTFOLIO).status_code == 200
+    assert client.put("/api/holdings", json=[HOLDING]).status_code == 200
+    assert [p["name"] for p in client.get("/api/portfolios").json()] == ["내 노후 자금"]
+    assert client.get("/api/holdings").json()[0]["quantity"] == 12
