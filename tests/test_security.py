@@ -1,5 +1,6 @@
 """Regression tests for the 2026-12-22 security review (order authorization, local-only access, input limits)."""
 
+import gzip
 import json
 import os
 import subprocess
@@ -476,3 +477,55 @@ def test_us_ticker_cannot_be_priced_in_won(toss: FakeToss, approver: Approver) -
 def test_cancel_order_id_stays_inside_its_path(toss: FakeToss, approver: Approver) -> None:
     client_bridge.handle_toss_action("toss_cancel_order", {"order_id": "../accounts/1"})
     assert toss.canceled in ([], ["..%2Faccounts%2F1"])
+
+
+# --- Toss gzips every response, even when asked not to ---
+
+
+class GzipToss(BaseHTTPRequestHandler):
+    denied = False
+
+    def log_message(self, fmt: str, *args: object) -> None:
+        return
+
+    def _reply(self) -> None:
+        self.rfile.read(int(self.headers.get("Content-Length", 0)))
+        status, payload = 200, {"access_token": "fake", "expires_in": 3600}
+        if self.denied:
+            status, payload = 403, {"error": "access_denied", "error_description": "IP address not allowed"}
+        elif self.path.startswith("/api/v1/accounts"):
+            payload = {"result": [{"accountSeq": 1, "accountNo": "11112222333"}]}
+        elif self.path.startswith("/api/v1/holdings"):
+            status, payload = 400, {"message": "점검 중입니다"}
+        body = gzip.compress(json.dumps(payload).encode())
+        self.send_response(status)
+        self.send_header("Content-Encoding", "gzip")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    do_GET = do_POST = _reply
+
+
+@pytest.fixture
+def gzip_toss(toss: FakeToss, monkeypatch: pytest.MonkeyPatch) -> Iterator[type[GzipToss]]:
+    monkeypatch.setattr(GzipToss, "denied", False)
+    server = ThreadingHTTPServer(("127.0.0.1", 0), GzipToss)
+    threading.Thread(target=server.serve_forever, args=(0.01,), daemon=True).start()
+    monkeypatch.setenv("TOSS_BASE_URL", f"http://127.0.0.1:{server.server_address[1]}")
+    yield GzipToss
+    server.shutdown()
+    server.server_close()
+
+
+def test_compressed_toss_responses_are_read(gzip_toss: type[GzipToss]) -> None:
+    assert client_bridge.TOSS_CLIENT.list_accounts()[0]["account_seq"] == 1
+
+
+def test_compressed_toss_error_reason_is_shown(gzip_toss: type[GzipToss]) -> None:
+    assert "점검 중입니다" in client_bridge.handle_toss_action("toss_sync", {})["error"]
+
+
+def test_token_403_shows_the_reason_toss_gave(gzip_toss: type[GzipToss]) -> None:
+    gzip_toss.denied = True
+    assert "IP address not allowed" in client_bridge.handle_toss_action("toss_sync", {})["error"]

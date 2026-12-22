@@ -14,6 +14,7 @@ Orders are never sent on the strength of a web request alone: each one is confir
 from __future__ import annotations
 
 import argparse
+import gzip
 import hashlib
 import json
 import math
@@ -576,6 +577,24 @@ def format_toss_limit_price(price: float, market: str, is_etf: bool = True) -> s
     return f"{price:.4f}"
 
 
+def _read_toss_body(resp: object) -> str:
+    """Toss gzips every response even though urllib asks for identity, and urllib does not decompress."""
+    raw = resp.read()
+    if raw[:2] == b"\x1f\x8b":
+        raw = gzip.decompress(raw)
+    return raw.decode("utf-8", errors="replace")
+
+
+def _toss_error_reason(body: str) -> str:
+    try:
+        data = json.loads(body)
+    except ValueError:
+        return body[:300]
+    if not isinstance(data, dict):
+        return body[:300]
+    return str(data.get("message") or data.get("error_description") or data.get("detail") or data.get("error") or body[:300])
+
+
 def _account_label(accounts: list[dict], seq: int) -> str:
     return next((_printable(a["label"], 80) for a in accounts if a["account_seq"] == seq), f"#{seq}")
 
@@ -638,17 +657,17 @@ class TossBrokerClient:
             )
             try:
                 with urllib.request.urlopen(req, timeout=15.0) as resp:
-                    data = json.loads(resp.read().decode("utf-8"))
+                    data = json.loads(_read_toss_body(resp))
             except urllib.error.HTTPError as exc:
-                detail = exc.read().decode("utf-8", errors="ignore")[:250]
+                detail = _toss_error_reason(_read_toss_body(exc))
                 if exc.code == 403:
                     raise RuntimeError(
-                        "토스증권 API 접근이 거부되었습니다(403 Forbidden). "
+                        f"토스증권 API 접근이 거부되었습니다(403): {detail} — "
                         "토스증권 Open API 설정(openapi.tossinvest.com)에 현재 내 PC의 공인 IP가 허용 IP로 등록되어 있는지 확인해 주세요."
                     ) from exc
                 if exc.code == 401:
                     raise RuntimeError(
-                        "토스증권 인증 실패(401). Client ID 또는 Client Secret이 올바른지 확인해 주세요."
+                        f"토스증권 인증 실패(401): {detail} — Client ID 또는 Client Secret이 올바른지 확인해 주세요."
                     ) from exc
                 raise RuntimeError(f"토스증권 토큰 발급 실패 (HTTP {exc.code}): {detail}") from exc
             except Exception as exc:
@@ -686,23 +705,10 @@ class TossBrokerClient:
         req = urllib.request.Request(f"{creds['base_url']}{path}", data=body, headers=headers, method=method)
         try:
             with urllib.request.urlopen(req, timeout=20.0) as resp:
-                raw = resp.read().decode("utf-8")
+                raw = _read_toss_body(resp)
                 return json.loads(raw) if raw.strip() else {}
         except urllib.error.HTTPError as exc:
-            err_body = exc.read().decode("utf-8", errors="ignore")
-            msg = err_body[:300]
-            try:
-                err_json = json.loads(err_body)
-                if isinstance(err_json, dict):
-                    msg = str(
-                        err_json.get("message")
-                        or err_json.get("error_description")
-                        or err_json.get("detail")
-                        or err_json.get("error")
-                        or msg
-                    )
-            except Exception:
-                pass
+            msg = _toss_error_reason(_read_toss_body(exc))
             if exc.code == 403:
                 raise RuntimeError(f"토스증권 API 권한/허용 IP 오류(403): {msg}") from exc
             raise RuntimeError(f"토스증권 API 요청 실패 (HTTP {exc.code}): {msg}") from exc
