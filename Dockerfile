@@ -22,4 +22,5 @@ ENV HOME=/home/user \
 
 EXPOSE 8765
 
-CMD ["sh", "-c", "exec uvicorn portfoliolab.api:app --host 0.0.0.0 --port ${PORT:-8765}"]
+# Without --no-proxy-headers, anyone could pose as another client by sending X-Forwarded-For
+CMD ["sh", "-c", "exec uvicorn portfoliolab.api:app --host 0.0.0.0 --port ${PORT:-8765} --no-proxy-headers"]

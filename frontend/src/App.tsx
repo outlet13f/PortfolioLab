@@ -53,7 +53,7 @@ import type {
   AccountType,
   AllocationItem,
   BacktestResponse,
-  BridgeStatusResponse,
+  PairedBridge,
   CurrencyCode,
   HealthStatus,
   HoldingItem,
@@ -154,7 +154,7 @@ const INITIAL_ALLOCATIONS: AllocationItem[] = [
   },
 ];
 
-const BRIDGE_STORAGE_KEY = 'portfoliolab_bridge_code';
+const BRIDGE_STORAGE_KEY = 'portfoliolab.bridge.v1';
 
 function formatMoney(val: number, currency: CurrencyCode): string {
   const sym = currency === 'KRW' ? '₩' : '$';
@@ -214,7 +214,8 @@ export default function App() {
 
   // Visitor PC CLI Bridge & Manual Terminal Paste state
   const [localBridge, setLocalBridge] = useState<LocalhostBridgeHealth | null>(null);
-  const [pairedBridge, setPairedBridge] = useState<BridgeStatusResponse | null>(null);
+  const [pairedBridge, setPairedBridge] = useState<PairedBridge | null>(null);
+  const [pairingNumber, setPairingNumber] = useState<string | null>(null);
   const [bridgeChecking, setBridgeChecking] = useState(false);
   const [cliModalTab, setCliModalTab] = useState<'bridge' | 'paste'>('bridge');
   const [promptBundle, setPromptBundle] = useState<AIPromptResponse | null>(null);
@@ -297,86 +298,70 @@ export default function App() {
     }
   }, []);
 
-  const connectPairingCode = useCallback(async (rawCode: string, silent = false) => {
-    const cleaned = rawCode.trim().toUpperCase();
-    if (!cleaned) return;
-    setBridgeChecking(true);
-    try {
-      const status = await api.getBridgeStatus(cleaned);
-      if (!status.found || !status.online) {
-        if (silent) {
-          setPairedBridge(null);
-          return;
-        }
-        throw new Error(
-          status.found
-            ? `페어링 코드(${cleaned})의 내 PC 브리지 응답이 끊어졌습니다. 터미널에서 브리지가 실행 중인지 확인해 주세요.`
-            : `페어링 코드(${cleaned})를 찾을 수 없습니다. 내 PC 터미널에 표시된 연결 코드를 확인해 주세요.`,
-        );
-      }
-      setPairedBridge(status);
-      try {
-        window.localStorage.setItem(BRIDGE_STORAGE_KEY, status.code);
-      } catch {
-        // ignore storage quota/privacy errors
-      }
-      if (!silent) {
-        setStatusMsg({
-          type: 'info',
-          text: `내 PC CLI 브리지(${status.platform} · 코드 ${status.code})가 연결되었습니다.`,
-        });
-      }
-    } finally {
-      setBridgeChecking(false);
-    }
-  }, []);
-
-  const disconnectPairing = useCallback(() => {
+  const forgetPairing = useCallback(() => {
     setPairedBridge(null);
     try {
       window.localStorage.removeItem(BRIDGE_STORAGE_KEY);
     } catch {
       // ignore
     }
-    setStatusMsg({ type: 'info', text: '내 PC 페어링 연결을 해제했습니다.' });
   }, []);
 
-  // Initial load + visitor PC CLI auto-discovery
-  useEffect(() => {
-    api.getHealth().then(setHealth).catch(() => {});
-    api.getPresets().then(setPresets).catch(() => {});
-    const showLoadError = (err: unknown) =>
-      setStatusMsg({ type: 'error', text: err instanceof Error ? err.message : '저장된 데이터를 불러오지 못했습니다.' });
-    userData.mode().then(setStorageMode).catch(() => {});
-    userData.listPortfolios().then(setSavedPortfolios).catch(showLoadError);
-    userData.getHoldings().then(setHoldings).catch(showLoadError);
-
-    void api.probeLocalhostBridge().then((detected) => {
-      if (detected) setLocalBridge(detected);
-    });
-
-    const params = new URLSearchParams(window.location.search);
-    const urlBridgeCode = params.get('bridge')?.trim().toUpperCase();
-    if (urlBridgeCode) {
-      setActivePage('ai');
-      void connectPairingCode(urlBridgeCode, false).catch((err) => {
-        setStatusMsg({ type: 'error', text: err instanceof Error ? err.message : '페어링 연결 실패' });
-      });
-      params.delete('bridge');
-      const nextSearch = params.toString();
-      const nextUrl = `${window.location.pathname}${nextSearch ? `?${nextSearch}` : ''}${window.location.hash}`;
-      window.history.replaceState({}, '', nextUrl);
-    } else {
+  /** Update the state of a PC that already approved this browser */
+  const refreshPairing = useCallback(
+    async (code: string, token: string) => {
+      setBridgeChecking(true);
       try {
-        const savedCode = window.localStorage.getItem(BRIDGE_STORAGE_KEY);
-        if (savedCode) {
-          void connectPairingCode(savedCode, true);
+        const status = await api.getBridgeStatus(code, token);
+        if (status.paired) {
+          setPairedBridge({ ...status, token });
+        } else {
+          forgetPairing();
+          setStatusMsg({ type: 'info', text: '내 PC 연결이 만료되었습니다. 필요하면 터미널의 연결 코드로 다시 연결해 주세요.' });
         }
       } catch {
-        // ignore
+        // e.g. the server is waking up: keep the pairing for next time
+      } finally {
+        setBridgeChecking(false);
       }
+    },
+    [forgetPairing],
+  );
+
+  /** Ask the person at the PC to approve this browser */
+  const connectPairingCode = useCallback(async (code: string) => {
+    const confirmNumber = String(1000 + (window.crypto.getRandomValues(new Uint32Array(1))[0] % 9000));
+    setBridgeChecking(true);
+    try {
+      const { found, online } = await api.getBridgeStatus(code);
+      if (!online) {
+        throw new Error(
+          found
+            ? '내 PC 브리지 응답이 끊어졌습니다. 터미널에서 브리지가 실행 중인지 확인해 주세요.'
+            : '연결 코드를 찾을 수 없습니다. 내 PC 터미널에 표시된 코드를 확인해 주세요.',
+        );
+      }
+      setPairingNumber(confirmNumber);
+      const token = await api.pairBridge(code, confirmNumber);
+      const status = await api.getBridgeStatus(code, token);
+      setPairedBridge({ ...status, token });
+      try {
+        window.localStorage.setItem(BRIDGE_STORAGE_KEY, JSON.stringify({ code: status.code, token }));
+      } catch {
+        // ignore storage quota/privacy errors
+      }
+      setStatusMsg({ type: 'info', text: `내 PC 브리지(${status.platform})가 연결되었습니다.` });
+    } finally {
+      setPairingNumber(null);
+      setBridgeChecking(false);
     }
-  }, [connectPairingCode]);
+  }, []);
+
+  const disconnectPairing = useCallback(() => {
+    if (pairedBridge) void api.unpairBridge(pairedBridge.code, pairedBridge.token).catch(() => {});
+    forgetPairing();
+    setStatusMsg({ type: 'info', text: '내 PC 페어링 연결을 해제했습니다.' });
+  }, [pairedBridge, forgetPairing]);
 
   // Measured preset evidence is computed in the background on the server: poll until ready.
   useEffect(() => {
@@ -505,6 +490,39 @@ export default function App() {
     executeBacktest(INITIAL_ALLOCATIONS);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  // Initial load + visitor PC CLI auto-discovery. Comes after the initial backtest, which clears the status message.
+  useEffect(() => {
+    api.getHealth().then(setHealth).catch(() => {});
+    api.getPresets().then(setPresets).catch(() => {});
+    const showLoadError = (err: unknown) =>
+      setStatusMsg({ type: 'error', text: err instanceof Error ? err.message : '저장된 데이터를 불러오지 못했습니다.' });
+    userData.mode().then(setStorageMode).catch(() => {});
+    userData.listPortfolios().then(setSavedPortfolios).catch(showLoadError);
+    userData.getHoldings().then(setHoldings).catch(showLoadError);
+
+    void api.probeLocalhostBridge().then((detected) => {
+      if (detected) setLocalBridge(detected);
+    });
+
+    const params = new URLSearchParams(window.location.search);
+    if (params.has('bridge')) {
+      // Never use a code from a link: it could be someone else's PC, which would then receive this visitor's data
+      setActivePage('ai');
+      setStatusMsg({ type: 'info', text: '안전을 위해 링크로는 연결하지 않습니다. 내 PC 터미널에 표시된 연결 코드를 직접 입력해 주세요.' });
+      params.delete('bridge');
+      const nextSearch = params.toString();
+      const nextUrl = `${window.location.pathname}${nextSearch ? `?${nextSearch}` : ''}${window.location.hash}`;
+      window.history.replaceState({}, '', nextUrl);
+    }
+    try {
+      window.localStorage.removeItem('portfoliolab_bridge_code'); // from before browsers needed approval
+      const saved = JSON.parse(window.localStorage.getItem(BRIDGE_STORAGE_KEY) ?? 'null');
+      if (saved?.code && saved?.token) void refreshPairing(String(saved.code), String(saved.token));
+    } catch {
+      // ignore
+    }
+  }, [refreshPairing]);
 
   // Debounced instrument search
   useEffect(() => {
@@ -772,13 +790,13 @@ export default function App() {
         void refreshPromptBundle();
       } else {
         void probeLocalhostCli();
-        if (pairedBridge?.code) {
-          void connectPairingCode(pairedBridge.code, true);
+        if (pairedBridge) {
+          void refreshPairing(pairedBridge.code, pairedBridge.token);
         }
       }
       cliDialogRef.current?.showModal();
     },
-    [refreshPromptBundle, probeLocalhostCli, pairedBridge?.code, connectPairingCode],
+    [refreshPromptBundle, probeLocalhostCli, pairedBridge, refreshPairing],
   );
 
   const handleApplyRawCliOutput = useCallback(
@@ -853,6 +871,7 @@ export default function App() {
           claude_model: resolvedClaudeModel,
           execution_target: 'client_bridge',
           bridge_code: pairedBridge.code,
+          bridge_token: pairedBridge.token,
         });
       } else {
         res = await api.designWithAI({
@@ -924,12 +943,12 @@ export default function App() {
     (mode: 'execute' | 'sync' | 'orders') => {
       setTossModalTab(mode);
       void probeLocalhostCli();
-      if (pairedBridge?.code) {
-        void connectPairingCode(pairedBridge.code, true);
+      if (pairedBridge) {
+        void refreshPairing(pairedBridge.code, pairedBridge.token);
       }
       tossDialogRef.current?.showModal();
     },
-    [probeLocalhostCli, pairedBridge?.code, connectPairingCode],
+    [probeLocalhostCli, pairedBridge, refreshPairing],
   );
 
   const handleApplySyncedTossHoldings = useCallback(
@@ -3157,7 +3176,9 @@ export default function App() {
         pairedBridge={pairedBridge}
         bridgeChecking={bridgeChecking}
         onProbeLocalhost={probeLocalhostCli}
-        onConnectPairingCode={(code) => connectPairingCode(code, false)}
+        pairingNumber={pairingNumber}
+        onConnectPairingCode={connectPairingCode}
+        onRefreshPairing={() => void (pairedBridge && refreshPairing(pairedBridge.code, pairedBridge.token))}
         onDisconnectPairing={disconnectPairing}
         promptBundle={promptBundle}
         promptLoading={promptLoading}

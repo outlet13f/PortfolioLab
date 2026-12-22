@@ -11,7 +11,7 @@ import {
 import { api, type TossRouteOptions } from './api';
 import { CopyButton, ensureCopyCommandListener, useDialogLightDismiss } from './ClientCliModal';
 import type {
-  BridgeStatusResponse,
+  PairedBridge,
   CurrencyCode,
   HoldingItem,
   LocalhostBridgeHealth,
@@ -100,7 +100,7 @@ export interface TossBrokerModalProps {
   fxRate: number;
   serverTossStatus?: TossConfigStatus;
   localBridge: LocalhostBridgeHealth | null;
-  pairedBridge: BridgeStatusResponse | null;
+  pairedBridge: PairedBridge | null;
   onOpenCliBridgeModal: () => void;
   onProbeLocalhost: () => Promise<void>;
   onApplySyncedHoldings: (
@@ -188,7 +188,7 @@ export function TossBrokerModal({
       return { useLocalhostBridge: true };
     }
     if (pairedBridge?.online && pairedBridge.code) {
-      return { bridgeCode: pairedBridge.code };
+      return { bridgeCode: pairedBridge.code, bridgeToken: pairedBridge.token };
     }
     return {};
   }, [localBridge, pairedBridge]);

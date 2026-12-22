@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import Literal
+from typing import Annotated, Literal
 
 from pydantic import BaseModel, Field
 
@@ -25,8 +25,12 @@ class InstrumentInfo(BaseModel):
     description: str = ""
 
 
+MAX_ALLOCATIONS = 200
+MAX_HOLDINGS = 500
+
+
 class AllocationItem(BaseModel):
-    ticker: str
+    ticker: str = Field(..., max_length=40)
     name: str = ""
     market: MarketType = "US"
     currency: CurrencyCode = "USD"
@@ -46,7 +50,7 @@ class InvestorProfile(BaseModel):
     market_preference: Literal["US_ONLY", "KR_ONLY", "MIXED"] = "MIXED"
     account_type: AccountType = "GENERAL"
     dividend_preference: Literal["LOW", "MEDIUM", "HIGH"] = "MEDIUM"
-    notes: str = ""
+    notes: str = Field("", max_length=10_000)
 
 
 class PortfolioRecord(BaseModel):
@@ -56,7 +60,7 @@ class PortfolioRecord(BaseModel):
     base_currency: CurrencyCode = "KRW"
     benchmark: str = "SPY"
     rebalance_freq: RebalanceFreq = "QUARTERLY"
-    allocations: list[AllocationItem]
+    allocations: list[AllocationItem] = Field(..., max_length=MAX_ALLOCATIONS)
     profile: InvestorProfile | None = None
     created_at: str | None = None
     updated_at: str | None = None
@@ -87,7 +91,7 @@ class PortfolioImportResponse(BaseModel):
 
 
 class MarketRefreshRequest(BaseModel):
-    tickers: list[str] = Field(default_factory=list)
+    tickers: list[Annotated[str, Field(max_length=40)]] = Field(default_factory=list, max_length=200)
     include_proxies: bool = True
 
 
@@ -100,7 +104,7 @@ class MarketRefreshResponse(BaseModel):
 
 class HoldingItem(BaseModel):
     id: int | None = None
-    ticker: str
+    ticker: str = Field(..., max_length=40)
     name: str = ""
     market: MarketType = "US"
     currency: CurrencyCode = "USD"
@@ -111,7 +115,7 @@ class HoldingItem(BaseModel):
 
 
 class BacktestRequest(BaseModel):
-    allocations: list[AllocationItem]
+    allocations: list[AllocationItem] = Field(..., max_length=MAX_ALLOCATIONS)
     start_date: str | None = None
     end_date: str | None = None
     lookback_years: int = Field(5, ge=1, le=20)
@@ -157,7 +161,7 @@ class BacktestResponse(BaseModel):
 
 
 class OptimizeRequest(BaseModel):
-    allocations: list[AllocationItem]
+    allocations: list[AllocationItem] = Field(..., max_length=MAX_ALLOCATIONS)
     method: Literal["EQUAL", "INVERSE_VOL", "MAX_SHARPE", "MIN_VOL", "MAX_RETURN"] = "MAX_SHARPE"
     lookback_years: int = Field(5, ge=1, le=15)
     base_currency: CurrencyCode = "KRW"
@@ -167,8 +171,8 @@ class OptimizeRequest(BaseModel):
 
 
 class RebalanceRequest(BaseModel):
-    allocations: list[AllocationItem]
-    holdings: list[HoldingItem]
+    allocations: list[AllocationItem] = Field(..., max_length=MAX_ALLOCATIONS)
+    holdings: list[HoldingItem] = Field(..., max_length=MAX_HOLDINGS)
     additional_cash: float = Field(0.0, ge=0.0, description="New cash added in base_currency")
     base_currency: CurrencyCode = "KRW"
     buy_only: bool = Field(False, description="If true, only allocate new cash / excess cash without selling")
@@ -209,13 +213,13 @@ class RebalanceResponse(BaseModel):
 
 class InterviewMessage(BaseModel):
     role: Literal["user", "assistant"]
-    content: str
+    content: str = Field(..., max_length=20_000)
 
 
 class AIDesignRequest(BaseModel):
     profile: InvestorProfile
-    messages: list[InterviewMessage] = Field(default_factory=list)
-    holdings: list[HoldingItem] = Field(default_factory=list)
+    messages: list[InterviewMessage] = Field(default_factory=list, max_length=200)
+    holdings: list[HoldingItem] = Field(default_factory=list, max_length=MAX_HOLDINGS)
     provider: AIProviderType = "auto"
     # Passed to a CLI as an argument: must not be able to look like an option or a shell operator
     gemini_model: str = Field("gemini-3-flash", pattern=r"^([A-Za-z0-9][A-Za-z0-9._-]{0,63})?$")
@@ -251,9 +255,23 @@ class BridgeRegisterResponse(BaseModel):
     bridge_secret: str
 
 
+class BridgePairRequest(BaseModel):
+    code: str = Field(..., max_length=20)
+    confirm_number: str = Field(..., pattern=r"^[0-9]{4}$", description="Shown in the browser and on the PC")
+
+
+class BridgePairResponse(BaseModel):
+    bridge_token: str
+
+
+class BridgeUnpairRequest(BaseModel):
+    code: str = Field(..., max_length=20)
+
+
 class BridgeStatusResponse(BaseModel):
     found: bool
     online: bool
+    paired: bool = Field(False, description="This browser was approved on the PC; otherwise PC details are left out")
     code: str
     platform: str = ""
     hostname: str = ""
@@ -297,7 +315,7 @@ class TossExecuteOrdersRequest(BaseModel):
     request_id: str = Field("", max_length=64, description="Required for live orders; the same ID is never sent twice")
     max_total_krw: float = Field(200_000_000.0, ge=100_000.0, description="Can only lower the limit set on the PC")
     fx_usdkrw: float = Field(1380.0, gt=0.0)
-    orders: list[TossOrderLineRequest]
+    orders: list[TossOrderLineRequest] = Field(..., max_length=200)
     bridge_code: str = ""
 
 
@@ -319,7 +337,7 @@ class PortfolioProposal(BaseModel):
     summary: str
     rebalance_freq: RebalanceFreq = "QUARTERLY"
     benchmark: str = "SPY"
-    allocations: list[AllocationItem]
+    allocations: list[AllocationItem] = Field(..., max_length=MAX_ALLOCATIONS)
     key_risks: list[str] = Field(default_factory=list)
     metrics: BacktestMetrics | None = None
 
@@ -332,7 +350,7 @@ class AIDesignResponse(BaseModel):
 
 
 class SimulationRequest(BaseModel):
-    allocations: list[AllocationItem]
+    allocations: list[AllocationItem] = Field(..., max_length=MAX_ALLOCATIONS)
     horizon_years: int = Field(10, ge=1, le=40)
     lookback_years: int = Field(5, ge=1, le=15)
     initial_capital: float = Field(20_000_000, ge=0)
@@ -475,8 +493,8 @@ class DiscoverRequest(BaseModel):
     source_filter: Literal["ALL", "CATALOG", "SAVED"] = "ALL"
     sort_by: Literal["MATCH", "DIVIDEND", "LOW_RISK", "EQUITY_HIGH"] = "MATCH"
     profile: InvestorProfile = Field(default_factory=InvestorProfile)
-    holdings: list[HoldingItem] = Field(default_factory=list)
-    saved_portfolios: list[PortfolioRecord] = Field(default_factory=list, description="The user's own list; the server keeps none")
+    holdings: list[HoldingItem] = Field(default_factory=list, max_length=MAX_HOLDINGS)
+    saved_portfolios: list[PortfolioRecord] = Field(default_factory=list, max_length=500, description="The user's own list; the server keeps none")
 
 
 class DiscoverPortfolioItem(BaseModel):
@@ -501,7 +519,7 @@ class DiscoverPortfolioItem(BaseModel):
     base_currency: CurrencyCode = "KRW"
     benchmark: str = "SPY"
     rebalance_freq: RebalanceFreq = "QUARTERLY"
-    allocations: list[AllocationItem]
+    allocations: list[AllocationItem] = Field(..., max_length=MAX_ALLOCATIONS)
     match_score: int = 0
     match_reasons: list[str] = Field(default_factory=list)
 

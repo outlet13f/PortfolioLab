@@ -2,12 +2,14 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import re
 from collections.abc import Awaitable, Callable
 from pathlib import Path
+from typing import Annotated
 from urllib.parse import urlsplit
 
-from fastapi import Depends, FastAPI, File, Header, HTTPException, Query, Request, UploadFile
+from fastapi import Body, Depends, FastAPI, File, Header, HTTPException, Query, Request, UploadFile
 from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
@@ -19,8 +21,10 @@ from portfoliolab.client_bridge import APPROVAL_TIMEOUT_SEC, get_toss_status, ha
 from portfoliolab.discovery import PortfolioDiscoveryService
 from portfoliolab.evidence import PresetEvidenceService
 from portfoliolab.exporter import render_portfolio_markdown, render_rebalance_csv
+from portfoliolab.limits import BodyLimitMiddleware, RateLimiter
 from portfoliolab.market import MarketDataService
 from portfoliolab.models import (
+    MAX_HOLDINGS,
     AIDesignRequest,
     AIDesignResponse,
     AIParseRequest,
@@ -28,10 +32,13 @@ from portfoliolab.models import (
     AllocationItem,
     BacktestRequest,
     BacktestResponse,
+    BridgePairRequest,
+    BridgePairResponse,
     BridgeRegisterRequest,
     BridgeRegisterResponse,
     BridgeResultRequest,
     BridgeStatusResponse,
+    BridgeUnpairRequest,
     DiscoverRequest,
     DiscoverResponse,
     HoldingItem,
@@ -64,6 +71,17 @@ _SAFE_HOST_RE = re.compile(r"^[A-Za-z0-9._:\-\[\]]+$")
 # Actions a person must confirm on the PC: leave time for the prompt and then for sending the orders.
 _APPROVED_TOSS_ACTIONS = ("toss_execute", "toss_cancel_order")
 _APPROVED_TOSS_TIMEOUT_SEC = APPROVAL_TIMEOUT_SEC + 150.0
+_PAIR_TIMEOUT_SEC = APPROVAL_TIMEOUT_SEC + 10.0
+_DEFAULT_AI_DAILY_LIMIT = 200
+_DAY_SEC = 86_400.0
+
+
+def _ai_daily_limit() -> int:
+    raw = os.environ.get("PORTFOLIOLAB_AI_DAILY_LIMIT", "").strip()
+    return int(raw) if raw.isdecimal() else _DEFAULT_AI_DAILY_LIMIT
+
+
+BridgeToken = Annotated[str, Header(alias="X-Bridge-Token")]
 
 
 def _is_cross_site(request: Request) -> bool:
@@ -124,12 +142,19 @@ def create_app(db_path: Path | str | None = None) -> FastAPI:
         description="AI-assisted KR/US Stock & ETF Portfolio Architect, Quantitative Backtester, and Rebalancer",
     )
 
+    limiter = RateLimiter()
+    app.add_middleware(BodyLimitMiddleware)
+
     @app.middleware("http")
-    async def refuse_cross_site_requests(
+    async def guard_requests(
         request: Request, call_next: Callable[[Request], Awaitable[Response]]
     ) -> Response:
         if request.url.path.startswith("/api/") and _is_cross_site(request):
             return JSONResponse({"detail": "다른 사이트에서 보낸 요청은 허용되지 않습니다."}, status_code=403)
+        wait_sec = 0 if _is_this_machine(request) else limiter.check_request(request)
+        if wait_sec:
+            detail = f"요청이 너무 많습니다. {wait_sec}초 후 다시 시도해 주세요."
+            return JSONResponse({"detail": detail}, status_code=429, headers={"Retry-After": str(wait_sec)})
         return await call_next(request)
 
     app.state.storage = storage
@@ -230,7 +255,7 @@ def create_app(db_path: Path | str | None = None) -> FastAPI:
         return _with_prices(storage.list_holdings())
 
     @app.post("/api/holdings/price", response_model=list[HoldingItem])
-    def price_holdings(items: list[HoldingItem]) -> list[HoldingItem]:
+    def price_holdings(items: Annotated[list[HoldingItem], Body(max_length=MAX_HOLDINGS)]) -> list[HoldingItem]:
         """Normalize and price holdings kept in the visitor's browser, without storing them."""
         priced: list[HoldingItem] = []
         for item in items:
@@ -251,6 +276,8 @@ def create_app(db_path: Path | str | None = None) -> FastAPI:
             parsed = parse_holdings_csv(raw)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if len(parsed) > MAX_HOLDINGS:
+            raise HTTPException(status_code=400, detail=f"보유 종목은 {MAX_HOLDINGS}개까지 올릴 수 있습니다.")
 
         if save and _is_this_machine(request):
             parsed = storage.replace_holdings(parsed)
@@ -300,18 +327,40 @@ def create_app(db_path: Path | str | None = None) -> FastAPI:
 
     @app.post("/api/cli-bridge/register", response_model=BridgeRegisterResponse)
     async def register_cli_bridge(req: BridgeRegisterRequest) -> BridgeRegisterResponse:
-        reg = bridge_hub.register(
-            platform=req.platform,
-            hostname=req.hostname,
-            ai_providers=req.ai_providers,
-            toss=req.toss,
-            preferred_code=req.preferred_code,
-        )
+        try:
+            reg = bridge_hub.register(
+                platform=req.platform,
+                hostname=req.hostname,
+                ai_providers=req.ai_providers,
+                toss=req.toss,
+                preferred_code=req.preferred_code,
+            )
+        except ConnectionError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
         return BridgeRegisterResponse(**reg)
 
     @app.get("/api/cli-bridge/status/{code}", response_model=BridgeStatusResponse)
-    async def get_cli_bridge_status(code: str) -> BridgeStatusResponse:
-        return BridgeStatusResponse(**bridge_hub.get_status(code))
+    async def get_cli_bridge_status(code: str, token: BridgeToken = "") -> BridgeStatusResponse:
+        return BridgeStatusResponse(**bridge_hub.get_status(code, token))
+
+    @app.post("/api/cli-bridge/pair", response_model=BridgePairResponse)
+    async def pair_cli_bridge(req: BridgePairRequest) -> BridgePairResponse:
+        try:
+            token = await bridge_hub.pair(req.code, req.confirm_number, timeout=_PAIR_TIMEOUT_SEC)
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except (LookupError, ConnectionError, TimeoutError) as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+        return BridgePairResponse(bridge_token=token)
+
+    @app.post("/api/cli-bridge/unpair")
+    async def unpair_cli_bridge(req: BridgeUnpairRequest, token: BridgeToken = "") -> dict[str, bool]:
+        bridge_hub.revoke_token(req.code, token)
+        return {"ok": True}
+
+    def _require_paired(request: Request, code: str) -> None:
+        if not bridge_hub.is_paired(code, request.headers.get("x-bridge-token", "")):
+            raise HTTPException(status_code=401, detail="이 브라우저는 내 PC에서 승인되지 않았습니다. 연결 창에서 코드를 입력해 다시 연결해 주세요.")
 
     @app.get("/api/cli-bridge/poll")
     async def poll_cli_bridge(
@@ -344,6 +393,7 @@ def create_app(db_path: Path | str | None = None) -> FastAPI:
     async def _route_toss_action(request: Request, action: str, payload: dict, bridge_code: str) -> dict:
         code = bridge_code.strip()
         if code:
+            _require_paired(request, code)
             try:
                 job_res = await bridge_hub.dispatch_job(
                     code=code,
@@ -427,7 +477,7 @@ def create_app(db_path: Path | str | None = None) -> FastAPI:
             ) from exc
 
     @app.post("/api/ai/design", response_model=AIDesignResponse)
-    async def ai_design(req: AIDesignRequest) -> AIDesignResponse:
+    async def ai_design(request: Request, req: AIDesignRequest) -> AIDesignResponse:
         use_paired_bridge = (
             req.provider != "rule"
             and req.execution_target != "server"
@@ -439,6 +489,7 @@ def create_app(db_path: Path | str | None = None) -> FastAPI:
                     status_code=400,
                     detail="내 PC CLI 브리지 페어링 코드가 없습니다. 먼저 내 PC CLI를 연결해 주세요.",
                 )
+            _require_paired(request, req.bridge_code)
             prompt = advisor._build_prompt(req)
             try:
                 job_res = await bridge_hub.dispatch_job(
@@ -460,6 +511,11 @@ def create_app(db_path: Path | str | None = None) -> FastAPI:
                 if req.execution_target == "client_bridge":
                     raise HTTPException(status_code=502, detail=str(exc)) from exc
 
+        # Visitors share the server's own AI quota, which may be billed
+        if req.provider != "rule" and not _is_this_machine(request) and limiter.hit("ai-day", "all", _ai_daily_limit(), _DAY_SEC):
+            res = await asyncio.to_thread(advisor.design_portfolio, req.model_copy(update={"provider": "rule"}))
+            res.advisor_commentary = f"오늘의 서버 AI 사용 한도에 도달해 내장 규칙 엔진으로 설계했습니다.\n\n{res.advisor_commentary}"
+            return res
         return await asyncio.to_thread(advisor.design_portfolio, req)
 
     @app.post("/api/export/markdown", response_class=PlainTextResponse)

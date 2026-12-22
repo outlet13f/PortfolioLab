@@ -853,6 +853,7 @@ def test_visitor_pc_cli_bridge_script_prompt_parse_and_relay(tmp_path: Path, mon
             "execution_target": "client_bridge",
             "bridge_code": code,
         },
+        headers={"X-Bridge-Token": hub.issue_token(code)},
     )
     worker.join(timeout=5.0)
     assert design_res.status_code == 200
@@ -1454,7 +1455,11 @@ def test_toss_securities_local_bridge_dry_run_safety_and_relay(tmp_path: Path, m
 
         t_worker = threading.Thread(target=_toss_relay_worker, daemon=True)
         t_worker.start()
-        relayed_sync = client.post("/api/toss/sync", json={"bridge_code": b_code})
+        relayed_sync = client.post(
+            "/api/toss/sync",
+            json={"bridge_code": b_code},
+            headers={"X-Bridge-Token": client.app.state.bridge_hub.issue_token(b_code)},
+        )
         t_worker.join(timeout=5.0)
         assert relayed_sync.status_code == 200
         assert relayed_sync.json()["selected_account_seq"] == 7

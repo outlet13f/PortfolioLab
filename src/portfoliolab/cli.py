@@ -40,7 +40,7 @@ def main() -> None:
     if args.open:
         Timer(1.0, lambda: webbrowser.open(url)).start()
 
-    uvicorn.run("portfoliolab.api:app", host=args.host, port=args.port, reload=args.reload)
+    uvicorn.run("portfoliolab.api:app", host=args.host, port=args.port, reload=args.reload, proxy_headers=False)
 
 
 if __name__ == "__main__":

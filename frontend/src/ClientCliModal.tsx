@@ -3,8 +3,8 @@ import { Check, Copy, Download, Laptop, RefreshCw, Terminal, Unplug } from 'luci
 import type {
   AIDesignResponse,
   AIPromptResponse,
-  BridgeStatusResponse,
   LocalhostBridgeHealth,
+  PairedBridge,
 } from './types';
 
 // Document-wide copy handler per `modern-web-guidance: copy-button`
@@ -149,10 +149,13 @@ export interface ClientCliModalProps {
   dialogRef: React.RefObject<HTMLDialogElement>;
   initialTab: 'bridge' | 'paste';
   localBridge: LocalhostBridgeHealth | null;
-  pairedBridge: BridgeStatusResponse | null;
+  pairedBridge: PairedBridge | null;
+  /** Shown while the PC is asked to approve this browser */
+  pairingNumber: string | null;
   bridgeChecking: boolean;
   onProbeLocalhost: () => Promise<void>;
   onConnectPairingCode: (code: string) => Promise<void>;
+  onRefreshPairing: () => void;
   onDisconnectPairing: () => void;
   promptBundle: AIPromptResponse | null;
   promptLoading: boolean;
@@ -160,14 +163,21 @@ export interface ClientCliModalProps {
   onSubmitRawCliOutput: (rawOutput: string, providerLabel: string) => Promise<AIDesignResponse>;
 }
 
+// Outside the component so that it runs once per appearance, not on every render
+function scrollToCenter(el: HTMLElement | null) {
+  el?.scrollIntoView({ block: 'center' });
+}
+
 export function ClientCliModal({
   dialogRef,
   initialTab,
   localBridge,
   pairedBridge,
+  pairingNumber,
   bridgeChecking,
   onProbeLocalhost,
   onConnectPairingCode,
+  onRefreshPairing,
   onDisconnectPairing,
   promptBundle,
   promptLoading,
@@ -179,7 +189,7 @@ export function ClientCliModal({
   const [osChoice, setOsChoice] = useState<'unix' | 'win'>('unix');
   const [cliChoice, setCliChoice] = useState<'gemini' | 'claude' | 'prompt'>('gemini');
 
-  const [codeInput, setCodeInput] = useState(pairedBridge?.code || '');
+  const [codeInput, setCodeInput] = useState('');
   const [pairError, setPairError] = useState('');
 
   const [rawJsonInput, setRawJsonInput] = useState('');
@@ -198,12 +208,6 @@ export function ClientCliModal({
   useEffect(() => {
     setTab(initialTab);
   }, [initialTab]);
-
-  useEffect(() => {
-    if (pairedBridge?.code) {
-      setCodeInput(pairedBridge.code);
-    }
-  }, [pairedBridge?.code]);
 
   useEffect(() => {
     if (
@@ -230,14 +234,15 @@ export function ClientCliModal({
   const handlePairSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     const cleaned = codeInput.trim().toUpperCase();
-    if (cleaned.length < 4) {
-      setPairError('터미널에 출력된 페어링 코드를 입력해 주세요.');
+    if (cleaned.length < 10) {
+      setPairError('터미널에 출력된 연결 코드 10자리를 입력해 주세요.');
       codeFieldRef.current?.focus();
       return;
     }
     setPairError('');
     try {
       await onConnectPairingCode(cleaned);
+      setCodeInput('');
     } catch (err) {
       setPairError(err instanceof Error ? err.message : '페어링 연결에 실패했습니다.');
       codeFieldRef.current?.focus();
@@ -363,7 +368,7 @@ export function ClientCliModal({
                   <button
                     type="button"
                     className="btn btn-sm"
-                    onClick={() => void onConnectPairingCode(pairedBridge.code)}
+                    onClick={onRefreshPairing}
                     disabled={bridgeChecking}
                   >
                     <RefreshCw size={14} aria-hidden="true" /> 확인
@@ -434,11 +439,11 @@ export function ClientCliModal({
           {/* Step 2: Pairing code form (Safari / strict browser fallback) */}
           <div className="card" style={{ padding: '0.95rem' }}>
             <h2 id={`${uid}-pair-heading`} style={{ margin: '0 0 0.35rem', fontSize: '0.92rem' }}>
-              2단계. 자동 감지가 안 될 때 — 터미널의 페어링 코드로 연결 (Safari · 보안 브라우저 호환)
+              2단계. 자동 감지가 안 될 때 — 터미널의 연결 코드로 연결 (Safari · 보안 브라우저 호환)
             </h2>
             <p id={`${uid}-pair-help`} style={{ margin: '0 0 0.7rem', fontSize: '0.81rem', color: 'var(--text-muted)' }}>
               Chrome·Edge는 1단계 실행 직후 자동으로 감지됩니다. Safari나 로컬 네트워크 접근이 차단된 브라우저에서는 터미널에 표시된
-              연결 코드(예: <code>A7K9M2XQ4T</code>)를 입력하거나 원클릭 연결 주소를 여세요.
+              연결 코드(예: <code>A7K9M2XQ4T</code>)를 직접 입력한 뒤, 터미널에서 <code>yes</code>로 승인하세요. 남이 보내 준 코드는 입력하지 마세요.
             </p>
 
             <form action="/api/cli-bridge/status" method="GET" aria-labelledby={`${uid}-pair-heading`} onSubmit={handlePairSubmit}>
@@ -451,7 +456,7 @@ export function ClientCliModal({
                     name="pairing_code"
                     type="text"
                     maxLength={12}
-                    placeholder="예: A7K9M2"
+                    placeholder="예: A7K9M2XQ4T"
                     autoCorrect="off"
                     autoCapitalize="characters"
                     spellCheck={false}
@@ -465,8 +470,23 @@ export function ClientCliModal({
                     }}
                   />
                   <button type="submit" className="btn btn-primary" style={{ minBlockSize: '44px' }} disabled={bridgeChecking}>
-                    {bridgeChecking ? '연결 확인 중...' : '페어링 연결'}
+                    {pairingNumber ? '승인 대기 중...' : bridgeChecking ? '연결 확인 중...' : '페어링 연결'}
                   </button>
+                </div>
+                <div role="status">
+                  {pairingNumber && (
+                    <div
+                      ref={scrollToCenter}
+                      className="cli-connect-box"
+                      style={{ marginBlockStart: '0.6rem' }}
+                    >
+                      확인 번호 <strong style={{ fontSize: '1.3rem', letterSpacing: '0.15em' }}>{pairingNumber}</strong>
+                      <div style={{ fontSize: '0.82rem', color: 'var(--text-muted)' }}>
+                        내 PC 터미널에 같은 번호가 보이면 90초 안에 <code>yes</code>를 입력하세요. 번호가 다르거나 터미널에 아무것도 뜨지 않으면
+                        내 PC가 아니니 연결하지 마세요.
+                      </div>
+                    </div>
+                  )}
                 </div>
                 {pairError && (
                   <span id={`${uid}-pair-err`} role="alert" style={{ fontSize: '0.81rem', color: 'var(--negative)', fontWeight: 600 }}>

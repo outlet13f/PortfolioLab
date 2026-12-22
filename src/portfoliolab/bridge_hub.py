@@ -10,8 +10,10 @@ from dataclasses import dataclass, field
 CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
 SESSION_IDLE_TTL_SEC = 7200.0
 ACTIVE_HEARTBEAT_WINDOW_SEC = 45.0
-# The code alone grants access to a visitor's PC, so it must not be guessable (32^10 = 2^50).
+# The code lets a browser ask for access to a visitor's PC, so it must not be guessable (32^10 = 2^50).
 CODE_LENGTH = 10
+MAX_SESSIONS = 500
+MAX_BROWSERS_PER_PC = 5
 
 
 @dataclass
@@ -40,6 +42,8 @@ class BridgeSession:
     pending_jobs: deque[BridgeJob] = field(default_factory=deque)
     active_jobs: dict[str, BridgeJob] = field(default_factory=dict)
     waiters: list[tuple[asyncio.AbstractEventLoop, asyncio.Event]] = field(default_factory=list)
+    # Browsers approved on the PC; approving one too many drops the oldest
+    tokens: deque[str] = field(default_factory=lambda: deque(maxlen=MAX_BROWSERS_PER_PC))
 
     def is_online(self, now: float | None = None) -> bool:
         ts = time.monotonic() if now is None else now
@@ -56,24 +60,38 @@ class BridgeSession:
 class CLIBridgeHub:
     """In-memory pairing & long-poll relay between deployed web server and visitor PC CLI bridges."""
 
-    def __init__(self) -> None:
+    def __init__(self, max_sessions: int = MAX_SESSIONS) -> None:
         self._sessions: dict[str, BridgeSession] = {}
+        self._max_sessions = max_sessions
 
     def _cleanup_expired(self) -> None:
         now = time.monotonic()
         expired = [code for code, s in self._sessions.items() if (now - s.last_seen) > SESSION_IDLE_TTL_SEC]
         for code in expired:
-            sess = self._sessions.pop(code, None)
-            if sess:
-                for job in list(sess.active_jobs.values()) + list(sess.pending_jobs):
-                    def _expire(j: BridgeJob = job) -> None:
-                        if not j.future.done():
-                            j.future.set_exception(RuntimeError("내 PC 브리지 세션이 만료되었습니다."))
+            self._drop(code)
 
-                    try:
-                        job.loop.call_soon_threadsafe(_expire)
-                    except RuntimeError:
-                        pass
+    def _drop(self, code: str) -> None:
+        sess = self._sessions.pop(code, None)
+        if sess is None:
+            return
+        for job in list(sess.active_jobs.values()) + list(sess.pending_jobs):
+
+            def _expire(j: BridgeJob = job) -> None:
+                if not j.future.done():
+                    j.future.set_exception(ConnectionError("내 PC 브리지 세션이 만료되었습니다."))
+
+            try:
+                job.loop.call_soon_threadsafe(_expire)
+            except RuntimeError:
+                pass
+
+    def _make_room(self) -> None:
+        if len(self._sessions) < self._max_sessions:
+            return
+        oldest = min(self._sessions.values(), key=lambda s: s.last_seen)
+        if oldest.is_online():
+            raise ConnectionError("서버에 연결된 PC가 너무 많습니다. 잠시 후 다시 시도해 주세요.")
+        self._drop(oldest.code)
 
     @staticmethod
     def _normalize_code(raw: str) -> str:
@@ -95,17 +113,11 @@ class CLIBridgeHub:
         preferred_code: str = "",
     ) -> dict[str, str]:
         self._cleanup_expired()
+        self._make_room()
         pref = self._normalize_code(preferred_code)
-        now = time.monotonic()
-        if len(pref) >= CODE_LENGTH:
-            existing = self._sessions.get(pref)
-            # Reuse preferred code only if unoccupied or offline (e.g. after server restart or bridge reconnect)
-            if existing is None or not existing.is_online(now):
-                code = pref
-            else:
-                code = self._generate_code()
-        else:
-            code = self._generate_code()
+        # A known code is never handed over, not even while its PC is silent: that PC still holds the secret
+        # and simply resumes polling. Only a restarted server has no session for it.
+        code = pref if len(pref) >= CODE_LENGTH and pref not in self._sessions else self._generate_code()
 
         secret = secrets.token_urlsafe(24)
         self._sessions[code] = BridgeSession(
@@ -118,24 +130,46 @@ class CLIBridgeHub:
         )
         return {"pairing_code": code, "bridge_secret": secret}
 
-    def get_status(self, code: str) -> dict:
+    def issue_token(self, code: str) -> str:
+        """Give a browser access to this PC. Call only after the person at the PC approved it."""
+        token = secrets.token_urlsafe(32)
+        self._sessions[self._normalize_code(code)].tokens.append(token)
+        return token
+
+    def _token_session(self, code: str, token: str) -> BridgeSession | None:
+        sess = self._sessions.get(self._normalize_code(code))
+        if sess is None or not any(hmac.compare_digest(t.encode(), token.encode()) for t in sess.tokens):
+            return None
+        return sess
+
+    def is_paired(self, code: str, token: str) -> bool:
+        return self._token_session(code, token) is not None
+
+    def revoke_token(self, code: str, token: str) -> None:
+        sess = self._token_session(code, token)
+        if sess is not None:
+            sess.tokens.remove(token)
+
+    async def pair(self, code: str, confirm_number: str, timeout: float) -> str:
+        """Ask the person at the PC to let a browser in; returns that browser's token."""
+        res = await self.dispatch_job(code=code, action="pair", payload={"confirm_number": confirm_number}, timeout=timeout)
+        data = res.get("data")
+        # An outdated bridge does not know this action and may still answer "ok"
+        if not isinstance(data, dict) or data.get("approved") is not True:
+            raise PermissionError(str(res.get("error") or "내 PC에서 승인되지 않았습니다. 브리지를 최신 명령어로 다시 실행한 뒤 시도해 주세요."))
+        return self.issue_token(code)
+
+    def get_status(self, code: str, token: str = "") -> dict:
         self._cleanup_expired()
         norm = self._normalize_code(code)
         sess = self._sessions.get(norm)
-        if not sess:
-            return {
-                "found": False,
-                "online": False,
-                "code": norm,
-                "platform": "",
-                "hostname": "",
-                "ai_providers": {},
-                "toss": {},
-            }
         now = time.monotonic()
+        if sess is None or not self.is_paired(norm, token):
+            return {"found": sess is not None, "online": sess is not None and sess.is_online(now), "paired": False, "code": norm}
         return {
             "found": True,
             "online": sess.is_online(now),
+            "paired": True,
             "code": sess.code,
             "platform": sess.platform,
             "hostname": sess.hostname,

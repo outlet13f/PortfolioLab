@@ -48,6 +48,7 @@ _SAFE_MODEL_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 _SYMBOL_RE = re.compile(r"[A-Z0-9][A-Z0-9.\-]{0,11}")
 _KR_SYMBOL_RE = re.compile(r"\d[0-9A-Z]{5}")
 _REQUEST_ID_RE = re.compile(r"[A-Za-z0-9_-]{8,64}")
+_CONFIRM_NUMBER_RE = re.compile(r"[0-9]{4}")
 _APPROVAL_LOCK = threading.Lock()
 
 
@@ -121,7 +122,7 @@ def request_terminal_approval(lines: list[str], timeout: float = APPROVAL_TIMEOU
         return False
     try:
         body = "\n".join(f"  {line}" for line in lines)
-        prompt = f"\n🔐 토스증권 실계좌 요청 확인\n{body}\n승인하려면 {timeout:.0f}초 안에 yes 를 입력하고 Enter: "
+        prompt = f"\n🔐 내 PC 승인 요청\n{body}\n승인하려면 {timeout:.0f}초 안에 yes 를 입력하고 Enter: "
         read_answer = _read_windows_answer if os.name == "nt" else _read_posix_answer
         return read_answer(prompt, timeout).strip().lower() == "yes"
     except OSError:
@@ -131,7 +132,7 @@ def request_terminal_approval(lines: list[str], timeout: float = APPROVAL_TIMEOU
 
 
 def _require_approval(lines: list[str]) -> None:
-    if not request_terminal_approval(lines):
+    if not request_terminal_approval(["[토스증권 실계좌 요청]", *lines]):
         raise PermissionError(
             "내 PC 터미널에서 승인되지 않아 전송하지 않았습니다. "
             "PortfolioLab(브리지)을 실행한 터미널에서 yes 를 입력해 승인해 주세요."
@@ -1222,6 +1223,30 @@ def handle_toss_action(action: str, payload: dict | None = None) -> dict:
         return {"ok": False, "error": str(exc)}
 
 
+def _approve_browser(confirm_number: str) -> dict:
+    """Let a browser use this PC through the server, if the person here recognizes its number."""
+    if not _CONFIRM_NUMBER_RE.fullmatch(confirm_number):
+        return {"ok": False, "approved": False, "error": "확인 번호가 올바르지 않습니다."}
+    approved = request_terminal_approval(
+        [
+            "[새 브라우저 연결]",
+            f"확인 번호: {confirm_number}",
+            "승인하면 그 브라우저에서 토스 잔고·주문 내역 조회와 AI CLI 실행을 할 수 있습니다.",
+            "웹 화면의 번호와 다르거나 직접 연결한 것이 아니면 승인하지 마세요.",
+        ]
+    )
+    if approved:
+        return {"ok": True, "approved": True}
+    return {"ok": False, "approved": False, "error": "내 PC 터미널에서 승인되지 않아 연결하지 않았습니다."}
+
+
+def handle_bridge_action(action: str, payload: dict | None = None) -> dict:
+    """Every action the server may relay to this PC, except running an AI CLI."""
+    if action == "pair":
+        return _approve_browser(str((payload or {}).get("confirm_number") or ""))
+    return handle_toss_action(action, payload)
+
+
 def _normalize_origin(url: str) -> str:
     if not url or url.startswith("__PORTFOLIOLAB_"):
         return ""
@@ -1441,9 +1466,8 @@ def run_relay_loop(state: BridgeState, preferred_code: str = "") -> None:
                     bridge_secret = str(data["bridge_secret"])
                     state.pairing_code = current_code
                     state.relay_connected = True
-                    pair_link = f"{state.server_url}/?bridge={current_code}"
                     print(f"🔗 서버 페어링 준비 완료! 연결 코드: {current_code}", flush=True)
-                    print(f"   원클릭 연결 주소: {pair_link}", flush=True)
+                    print(f"   {state.server_url} 의 연결 창에 이 코드를 직접 입력하세요. 다른 사람에게 알려 주지 마세요.", flush=True)
                 else:
                     state.relay_connected = False
                     print(f"⚠️ 서버 페어링 등록 대기 중 (HTTP {status})... 5초 후 재시도", flush=True)
@@ -1497,14 +1521,14 @@ def run_relay_loop(state: BridgeState, preferred_code: str = "") -> None:
                 code_snap: str,
                 sec_snap: str,
             ) -> None:
-                if act.startswith("toss_"):
-                    print(f"🏦 [원격 웹 요청] 내 PC 토스증권 API 실행 중... ({act})", flush=True)
-                    t_res = handle_toss_action(act, j_pay)
+                if act != "ai_cli":
+                    print(f"🏦 [원격 웹 요청] 처리 중... ({act})", flush=True)
+                    t_res = handle_bridge_action(act, j_pay)
                     ok_flag = bool("results" in t_res or t_res.get("ok"))
                     if ok_flag:
-                        print(f"✅ [토스증권 완료] {act}", flush=True)
+                        print(f"✅ [완료] {act}", flush=True)
                     else:
-                        print(f"⚠️ [토스증권 실패] {t_res.get('error')}", flush=True)
+                        print(f"⚠️ [실패] {t_res.get('error')}", flush=True)
                     result_body = {
                         "code": code_snap,
                         "job_id": jid,

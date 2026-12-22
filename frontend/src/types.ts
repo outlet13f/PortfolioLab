@@ -296,12 +296,19 @@ export interface ClientCLIProviderMap {
 export interface BridgeStatusResponse {
   found: boolean;
   online: boolean;
+  /** This browser was approved on the PC; otherwise the PC's details are empty */
+  paired: boolean;
   code: string;
   platform: string;
   hostname: string;
   ai_providers: ClientCLIProviderMap;
   toss?: TossConfigStatus;
   last_seen_sec?: number | null;
+}
+
+/** A PC whose user approved this browser, with the token that proves it */
+export interface PairedBridge extends BridgeStatusResponse {
+  token: string;
 }
 
 export interface LocalhostBridgeHealth {

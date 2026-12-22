@@ -3,6 +3,7 @@
 import gzip
 import json
 import os
+import socket
 import subprocess
 import sys
 import textwrap
@@ -20,7 +21,7 @@ from fastapi.testclient import TestClient
 from portfoliolab import client_bridge
 from portfoliolab.api import create_app
 from portfoliolab.bridge_hub import CLIBridgeHub
-from portfoliolab.models import HoldingItem, PortfolioRecord
+from portfoliolab.models import AIDesignResponse, HoldingItem, PortfolioRecord
 
 SRC_DIR = Path(client_bridge.__file__).resolve().parents[1]
 EVIL = "https://evil.example"
@@ -236,6 +237,7 @@ def test_relay_waits_longer_than_the_approval_prompt(tmp_path: Path, monkeypatch
         return {"ok": True, "data": {"ok": True}}
 
     monkeypatch.setattr(app.state.bridge_hub, "dispatch_job", fake_dispatch)
+    monkeypatch.setattr(CLIBridgeHub, "is_paired", lambda *_a: True)
     body = {"bridge_code": "X", "orders": [line()]}
     assert TestClient(app).post("/api/toss/orders/execute", json=body).status_code == 200
     assert seen["timeout"] > client_bridge.APPROVAL_TIMEOUT_SEC
@@ -618,3 +620,272 @@ def test_local_dashboard_still_saves_on_this_machine(tmp_path: Path) -> None:
     assert client.put("/api/holdings", json=[HOLDING]).status_code == 200
     assert [p["name"] for p in client.get("/api/portfolios").json()] == ["내 노후 자금"]
     assert client.get("/api/holdings").json()[0]["quantity"] == 12
+
+
+# --- Relay access: the code only introduces a browser; the PC decides ---
+
+NUMBER = "4821"
+
+
+class Relay:
+    """A deployed server, a paired PC answering jobs, and visitors on the internet."""
+
+    def __init__(self, tmp_path: Path) -> None:
+        self.app = create_app(db_path=tmp_path / "t.db")
+        self.hub = self.app.state.bridge_hub
+        self.pc = self.browser()
+        body = {"platform": "macOS", "hostname": "my-mac", "toss": {"configured": True, "client_id_hint": "abcd****"}}
+        reg = self.pc.post("/api/cli-bridge/register", json=body).json()
+        self.code, self.secret = reg["pairing_code"], reg["bridge_secret"]
+        self.jobs: list[dict] = []
+
+    def browser(self, ip: str = "203.0.113.9") -> TestClient:
+        return TestClient(self.app, base_url="http://lab.example.com", client=(ip, 50000))
+
+    def answer_one_job(self) -> threading.Thread:
+        def work() -> None:
+            headers = {"X-Bridge-Secret": self.secret}
+            job = self.pc.get(f"/api/cli-bridge/poll?code={self.code}&timeout=5", headers=headers).json()["job"]
+            if job is None:
+                return
+            self.jobs.append(job)
+            data = client_bridge.handle_bridge_action(job["action"], job["payload"])
+            body = {"code": self.code, "job_id": job["job_id"], "ok": bool(data.get("ok")), "error": data.get("error", ""), "data": data}
+            self.pc.post("/api/cli-bridge/result", headers=headers, json=body)
+
+        thread = threading.Thread(target=work, daemon=True)
+        thread.start()
+        return thread
+
+    def pair(self, browser: TestClient) -> object:
+        thread = self.answer_one_job()
+        res = browser.post("/api/cli-bridge/pair", json={"code": self.code, "confirm_number": NUMBER})
+        thread.join(timeout=10)
+        return res
+
+
+@pytest.fixture
+def relay(tmp_path: Path) -> Relay:
+    return Relay(tmp_path)
+
+
+def relay_calls(browser: TestClient, code: str, **headers: str) -> list[int]:
+    return [
+        browser.post("/api/toss/sync", json={"bridge_code": code}, headers=headers).status_code,
+        browser.post("/api/toss/orders/list", json={"bridge_code": code}, headers=headers).status_code,
+        browser.post("/api/toss/orders/execute", json={"bridge_code": code, "orders": [line()]}, headers=headers).status_code,
+        browser.post("/api/toss/orders/cancel", json={"bridge_code": code, "order_id": "1"}, headers=headers).status_code,
+        browser.get(f"/api/toss/status?bridge_code={code}", headers=headers).status_code,
+        browser.post("/api/ai/design", json={"profile": {}, "provider": "gemini", "bridge_code": code}, headers=headers).status_code,
+    ]
+
+
+def test_code_alone_cannot_use_the_pc(relay: Relay) -> None:
+    assert relay_calls(relay.browser(), relay.code) == [401] * 6
+    assert relay_calls(relay.browser(), relay.code, **{"X-Bridge-Token": "guess"}) == [401] * 6
+    assert not relay.hub._sessions[relay.code].pending_jobs
+
+
+def test_code_alone_does_not_reveal_the_pc(relay: Relay) -> None:
+    status = relay.browser().get(f"/api/cli-bridge/status/{relay.code}")
+    assert status.json()["online"] is True and status.json()["paired"] is False
+    assert "my-mac" not in status.text and "abcd" not in status.text
+
+
+def test_browser_approved_on_the_pc_can_use_it(relay: Relay, approver: Approver) -> None:
+    browser = relay.browser()
+    res = relay.pair(browser)
+    assert res.status_code == 200
+    assert NUMBER in approver.prompts[0]
+    headers = {"X-Bridge-Token": res.json()["bridge_token"]}
+    status = browser.get(f"/api/cli-bridge/status/{relay.code}", headers=headers).json()
+    assert status["paired"] is True and status["hostname"] == "my-mac"
+    thread = relay.answer_one_job()
+    assert browser.get(f"/api/toss/status?bridge_code={relay.code}", headers=headers).status_code == 200
+    thread.join(timeout=10)
+
+
+def test_browser_declined_on_the_pc_gets_no_token(relay: Relay, approver: Approver) -> None:
+    approver.answer = False
+    res = relay.pair(relay.browser())
+    assert res.status_code == 403 and "bridge_token" not in res.text
+
+
+def test_token_works_only_for_its_own_pc(relay: Relay, approver: Approver) -> None:
+    token = relay.pair(relay.browser()).json()["bridge_token"]
+    other = relay.pc.post("/api/cli-bridge/register", json={}).json()["pairing_code"]
+    assert relay_calls(relay.browser(), other, **{"X-Bridge-Token": token}) == [401] * 6
+
+
+def test_disconnecting_revokes_the_token(relay: Relay, approver: Approver) -> None:
+    browser = relay.browser()
+    headers = {"X-Bridge-Token": relay.pair(browser).json()["bridge_token"]}
+    assert browser.post("/api/cli-bridge/unpair", json={"code": relay.code}, headers=headers).status_code == 200
+    assert relay_calls(browser, relay.code, **headers) == [401] * 6
+
+
+@pytest.mark.parametrize("number", ["", "12", "12345", "12\n4", "abcd", "\u0661\u0662\u0663\u0664"])
+def test_confirm_number_is_four_plain_digits(relay: Relay, approver: Approver, number: str) -> None:
+    body = {"code": relay.code, "confirm_number": number}
+    assert relay.browser().post("/api/cli-bridge/pair", json=body).status_code == 422
+    assert client_bridge.handle_bridge_action("pair", {"confirm_number": number})["ok"] is False
+    assert approver.prompts == []
+
+
+def test_silent_session_cannot_be_taken_over(relay: Relay) -> None:
+    relay.hub._sessions[relay.code].last_seen -= 60
+    taken = relay.browser().post("/api/cli-bridge/register", json={"preferred_code": relay.code}).json()
+    assert taken["pairing_code"] != relay.code
+    # The real bridge was only offline for a moment: its secret still works
+    headers = {"X-Bridge-Secret": relay.secret}
+    assert relay.pc.get(f"/api/cli-bridge/poll?code={relay.code}&timeout=0.05", headers=headers).status_code == 200
+
+
+def test_bridge_keeps_its_code_after_a_server_restart(tmp_path: Path, relay: Relay) -> None:
+    fresh = TestClient(create_app(db_path=tmp_path / "t2.db"))
+    assert fresh.post("/api/cli-bridge/register", json={"preferred_code": relay.code}).json()["pairing_code"] == relay.code
+
+
+# --- Request size and rate limits ---
+
+
+def visitor_client(tmp_path: Path, **headers: str) -> TestClient:
+    app = create_app(db_path=tmp_path / "t.db")
+    return TestClient(app, base_url="http://lab.example.com", client=("10.0.0.1", 50000), headers=headers)
+
+
+def test_oversized_body_is_refused(tmp_path: Path) -> None:
+    client = visitor_client(tmp_path)
+    assert client.post("/api/portfolios/parse", content=b"x" * 2_100_000).status_code == 413
+
+
+def test_oversized_body_without_a_length_is_refused(tmp_path: Path) -> None:
+    client = visitor_client(tmp_path)
+    assert client.post("/api/portfolios/parse", content=(b"x" * 100_000 for _ in range(30))).status_code == 413
+
+
+def test_registration_body_is_kept_small(tmp_path: Path) -> None:
+    client = visitor_client(tmp_path)
+    assert client.post("/api/cli-bridge/register", json={"hostname": "x" * 20_000}).status_code == 413
+
+
+@pytest.mark.parametrize(
+    ("path", "body"),
+    [
+        ("/api/market/refresh", {"tickers": ["SPY"] * 201}),
+        ("/api/backtest", {"allocations": [{"ticker": "SPY", "weight": 1}] * 201}),
+        ("/api/holdings/price", [{"ticker": "SPY", "quantity": 1}] * 501),
+        ("/api/ai/prompt", {"profile": {"notes": "x" * 10_001}}),
+        ("/api/ai/prompt", {"profile": {}, "messages": [{"role": "user", "content": "x"}] * 201}),
+        ("/api/backtest", {"allocations": [{"ticker": "S" * 41, "weight": 1}]}),
+    ],
+)
+def test_oversized_lists_are_refused(tmp_path: Path, path: str, body: object) -> None:
+    assert visitor_client(tmp_path).post(path, json=body).status_code == 422
+
+
+def test_oversized_csv_is_refused(tmp_path: Path) -> None:
+    rows = "ticker,quantity\n" + "SPY,1\n" * 501
+    res = visitor_client(tmp_path).post("/api/holdings/upload-csv", files={"file": ("h.csv", rows)})
+    assert res.status_code == 400
+
+
+def hammer(client: TestClient, times: int, **headers: str) -> list[int]:
+    body = {"profile": {}, "provider": "rule"}
+    return [client.post("/api/ai/design", json=body, headers=headers).status_code for _ in range(times)]
+
+
+@pytest.fixture
+def fast_design(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    providers: list[str] = []
+
+    def design(self: object, req: object) -> dict:
+        providers.append(req.provider)
+        return AIDesignResponse(provider_used="x", advisor_commentary="", proposals=[])
+
+    monkeypatch.setattr("portfoliolab.ai_advisor.AIAdvisorService.design_portfolio", design)
+    return providers
+
+
+def test_one_visitor_is_rate_limited_without_affecting_others(tmp_path: Path, fast_design: list[str]) -> None:
+    client = visitor_client(tmp_path)
+    codes = hammer(client, 15, **{"CF-Connecting-IP": "198.51.100.1"})
+    assert codes[0] == 200 and codes[-1] == 429
+    assert hammer(client, 1, **{"CF-Connecting-IP": "198.51.100.2"}) == [200]
+
+
+def test_forwarded_for_cannot_dodge_the_limit(tmp_path: Path, fast_design: list[str]) -> None:
+    client = visitor_client(tmp_path)
+    codes = [hammer(client, 1, **{"CF-Connecting-IP": "198.51.100.1", "X-Forwarded-For": f"192.0.2.{i}"})[0] for i in range(15)]
+    assert codes[-1] == 429
+
+
+def test_neighbouring_ipv6_addresses_share_a_limit(tmp_path: Path, fast_design: list[str]) -> None:
+    client = visitor_client(tmp_path)
+    codes = [hammer(client, 1, **{"CF-Connecting-IP": f"2001:db8:1:2::{i:x}"})[0] for i in range(15)]
+    assert codes[-1] == 429
+
+
+def test_limit_tells_when_to_retry(tmp_path: Path, fast_design: list[str]) -> None:
+    client = visitor_client(tmp_path)
+    hammer(client, 15)
+    res = client.post("/api/ai/design", json={"profile": {}})
+    assert res.status_code == 429 and int(res.headers["Retry-After"]) >= 1
+
+
+def test_health_check_and_local_user_are_never_limited(tmp_path: Path, fast_design: list[str]) -> None:
+    client = visitor_client(tmp_path)
+    client.app.state.market.get_latest_usdkrw = lambda: 1400.0
+    assert {client.get("/api/health").status_code for _ in range(400)} == {200}
+    assert set(hammer(local_client(tmp_path), 30)) == {200}
+
+
+def test_paid_ai_has_a_daily_cap_and_falls_back(tmp_path: Path, fast_design: list[str], monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("PORTFOLIOLAB_AI_DAILY_LIMIT", "2")
+    client = visitor_client(tmp_path)
+    for i in range(4):  # different visitors
+        res = client.post("/api/ai/design", json={"profile": {}, "provider": "gemini"}, headers={"CF-Connecting-IP": f"198.51.100.{i}"})
+        assert res.status_code == 200
+    assert fast_design == ["gemini", "gemini", "rule", "rule"]
+    assert "한도" in res.json()["advisor_commentary"]
+
+
+def test_bridge_registrations_do_not_grow_without_bound() -> None:
+    hub = CLIBridgeHub(max_sessions=3)
+    live = [hub.register()["pairing_code"] for _ in range(3)]
+    with pytest.raises(ConnectionError):
+        hub.register()
+    hub._sessions[live[0]].last_seen -= 60  # an abandoned one makes room
+    hub.register()
+    assert live[0] not in hub._sessions and len(hub._sessions) == 3
+
+
+def test_deployed_server_ignores_forged_forwarded_for(tmp_path: Path) -> None:
+    """uvicorn replaces the client address with X-Forwarded-For by default: run the real command from the Dockerfile."""
+    dockerfile = (SRC_DIR.parent / "Dockerfile").read_text(encoding="utf-8")
+    command = json.loads(dockerfile.split("CMD ", 1)[1])[2].removeprefix("exec ").split()
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    args = [port if "PORT" in a else a for a in command[1:]]
+    env = {**os.environ, "PYTHONPATH": str(SRC_DIR), "PORTFOLIOLAB_DB_PATH": str(tmp_path / "t.db")}
+    server = subprocess.Popen(
+        [sys.executable, "-m", "uvicorn", *map(str, args)], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+    )
+    try:
+        codes = []
+        deadline = time.monotonic() + 30
+        while len(codes) < 35 and time.monotonic() < deadline:
+            headers = {"Host": "lab.example.com", "X-Forwarded-For": f"192.0.2.{len(codes)}"}
+            req = urllib.request.Request(f"http://127.0.0.1:{port}/api/cli-bridge/status/ABCDEFGHJK", headers=headers)
+            try:
+                with urllib.request.urlopen(req, timeout=5) as resp:
+                    codes.append(resp.status)
+            except urllib.error.HTTPError as exc:
+                codes.append(exc.code)
+            except OSError:
+                time.sleep(0.1)  # still starting
+    finally:
+        server.terminate()
+        server.wait(timeout=10)
+    assert codes[0] == 200 and codes[-1] == 429

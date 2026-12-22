@@ -36,6 +36,11 @@ export interface TossRouteOptions {
   useLocalhostBridge?: boolean;
   localhostBaseUrl?: string;
   bridgeCode?: string;
+  bridgeToken?: string;
+}
+
+function bridgeAuth(token?: string): Record<string, string> {
+  return token ? { 'X-Bridge-Token': token } : {};
 }
 
 async function requestTossEndpoint<T>(
@@ -67,18 +72,19 @@ async function requestTossEndpoint<T>(
   const code = route?.bridgeCode?.trim() || '';
   if (method === 'GET') {
     const qs = code ? `?bridge_code=${encodeURIComponent(code)}` : '';
-    return requestJson<T>(`${serverPath}${qs}`);
+    return requestJson<T>(`${serverPath}${qs}`, { headers: bridgeAuth(route?.bridgeToken) });
   }
   return requestJson<T>(serverPath, {
     method: 'POST',
+    headers: bridgeAuth(route?.bridgeToken),
     body: JSON.stringify({ ...(payload || {}), bridge_code: code }),
   });
 }
 
 async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
   const res = await fetch(url, {
-    headers: { 'Content-Type': 'application/json', ...(init?.headers || {}) },
     ...init,
+    headers: { 'Content-Type': 'application/json', ...(init?.headers || {}) },
   });
   if (!res.ok) {
     let detail = `요청 실패 (${res.status})`;
@@ -247,7 +253,7 @@ export const api = {
       body: JSON.stringify(payload),
     }),
 
-  designWithAI: (payload: {
+  designWithAI: ({ bridge_token, ...payload }: {
     profile: InvestorProfile;
     messages: InterviewMessage[];
     holdings: HoldingItem[];
@@ -256,9 +262,11 @@ export const api = {
     claude_model: string;
     execution_target?: AIExecutionTarget;
     bridge_code?: string;
+    bridge_token?: string;
   }) =>
     requestJson<AIDesignResponse>('/api/ai/design', {
       method: 'POST',
+      headers: bridgeAuth(bridge_token),
       body: JSON.stringify(payload),
     }),
 
@@ -285,8 +293,24 @@ export const api = {
       body: JSON.stringify(payload),
     }),
 
-  getBridgeStatus: (code: string) =>
-    requestJson<BridgeStatusResponse>(`/api/cli-bridge/status/${encodeURIComponent(code.trim())}`),
+  getBridgeStatus: (code: string, token?: string) =>
+    requestJson<BridgeStatusResponse>(`/api/cli-bridge/status/${encodeURIComponent(code.trim())}`, {
+      headers: bridgeAuth(token),
+    }),
+
+  /** Resolves once the person at the PC has approved this browser in the terminal */
+  pairBridge: (code: string, confirmNumber: string) =>
+    requestJson<{ bridge_token: string }>('/api/cli-bridge/pair', {
+      method: 'POST',
+      body: JSON.stringify({ code, confirm_number: confirmNumber }),
+    }).then((res) => res.bridge_token),
+
+  unpairBridge: (code: string, token: string) =>
+    requestJson<{ ok: boolean }>('/api/cli-bridge/unpair', {
+      method: 'POST',
+      headers: bridgeAuth(token),
+      body: JSON.stringify({ code }),
+    }),
 
   probeLocalhostBridge: async (baseUrl = 'http://127.0.0.1:8766'): Promise<LocalhostBridgeHealth | null> => {
     const controller = new AbortController();
