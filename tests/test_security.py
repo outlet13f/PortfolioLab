@@ -1,6 +1,8 @@
 """Regression tests for the 2026-12-22 security review (order authorization, local-only access, input limits)."""
 
+import csv
 import gzip
+import io
 import json
 import os
 import socket
@@ -12,6 +14,7 @@ import time
 import urllib.error
 import urllib.request
 from collections.abc import Iterator
+from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -25,6 +28,7 @@ from portfoliolab.models import AIDesignResponse, HoldingItem, PortfolioRecord
 
 SRC_DIR = Path(client_bridge.__file__).resolve().parents[1]
 EVIL = "https://evil.example"
+KST = timezone(timedelta(hours=9))
 
 
 class FakeToss:
@@ -32,6 +36,9 @@ class FakeToss:
         self.orders: list[dict] = []
         self.order_accounts: list[str] = []
         self.canceled: list[str] = []
+        now = datetime.now(KST)
+        self.regular_hours = (now - timedelta(hours=1), now + timedelta(hours=3))
+        self.order_list: list[dict] = []
         fake = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -48,6 +55,13 @@ class FakeToss:
             def do_GET(self) -> None:
                 if self.path.startswith("/api/v1/accounts"):
                     self._json({"result": [{"accountSeq": 1, "accountNo": "11112222333"}, {"accountSeq": 2, "accountNo": "99998888777"}]})
+                elif self.path.startswith("/api/v1/market-calendar/US"):
+                    start, end = (t.isoformat() for t in fake.regular_hours)
+                    closed = {"date": "2026-01-01", "regularMarket": None}
+                    day = {"date": "2026-01-02", "regularMarket": {"startTime": start, "endTime": end}}
+                    self._json({"result": {"today": closed, "previousBusinessDay": closed, "nextBusinessDay": day}})
+                elif self.path.startswith("/api/v1/orders"):
+                    self._json({"result": {"orders": fake.order_list}})
                 else:
                     self._json({"result": {"cashBuyingPower": "1000000"}})
 
@@ -699,7 +713,7 @@ def test_browser_approved_on_the_pc_can_use_it(relay: Relay, approver: Approver)
     assert NUMBER in approver.prompts[0]
     headers = {"X-Bridge-Token": res.json()["bridge_token"]}
     status = browser.get(f"/api/cli-bridge/status/{relay.code}", headers=headers).json()
-    assert status["paired"] is True and status["hostname"] == "my-mac"
+    assert status["paired"] is True and status["platform"] == "macOS"
     thread = relay.answer_one_job()
     assert browser.get(f"/api/toss/status?bridge_code={relay.code}", headers=headers).status_code == 200
     thread.join(timeout=10)
@@ -889,3 +903,124 @@ def test_deployed_server_ignores_forged_forwarded_for(tmp_path: Path) -> None:
         server.terminate()
         server.wait(timeout=10)
     assert codes[0] == 200 and codes[-1] == 429
+
+
+# --- Security headers, CSV formulas, and what a PC reveals about itself ---
+
+
+def test_page_cannot_run_foreign_scripts_or_be_framed(tmp_path: Path) -> None:
+    res = visitor_client(tmp_path).get("/")
+    policy = dict(part.strip().split(" ", 1) for part in res.headers["Content-Security-Policy"].split(";"))
+    assert policy["default-src"] == "'none'"
+    assert policy["script-src"] == "'self'"
+    assert policy["connect-src"] == "'self' http://127.0.0.1:8766"
+    assert policy["frame-ancestors"] == "'none'"
+    assert policy["base-uri"] == "'none'"
+    assert res.headers["X-Frame-Options"] == "DENY"
+
+
+def test_every_response_has_the_basic_headers(tmp_path: Path) -> None:
+    client = visitor_client(tmp_path)
+    responses = [
+        client.get("/"),
+        client.get("/bridge.py"),
+        client.get("/api/portfolios"),  # refused by the route
+        client.get("/api/storage-mode", headers={"Origin": EVIL}),  # refused by the middleware
+        client.post("/api/portfolios/parse", content=b"x" * 2_100_000),  # refused while being read
+    ]
+    assert [r.status_code for r in responses] == [200, 200, 403, 403, 413]
+    for res in responses:
+        assert res.headers["X-Content-Type-Options"] == "nosniff"
+        assert res.headers["Referrer-Policy"] == "same-origin"
+        assert "Content-Security-Policy" in res.headers
+
+
+def test_personal_api_data_is_not_cached(tmp_path: Path) -> None:
+    client = visitor_client(tmp_path)
+    assert client.get("/api/storage-mode").headers["Cache-Control"] == "no-store"
+    assert "Cache-Control" not in client.get("/").headers
+
+
+def test_https_is_enforced_only_where_it_is_used(tmp_path: Path) -> None:
+    client = visitor_client(tmp_path)
+    assert "max-age=" in client.get("/", headers={"X-Forwarded-Proto": "https"}).headers["Strict-Transport-Security"]
+    assert "Strict-Transport-Security" not in client.get("/").headers
+
+
+@pytest.mark.parametrize("path", ["/docs", "/redoc", "/openapi.json"])
+def test_generated_api_docs_are_off(tmp_path: Path, path: str) -> None:
+    assert visitor_client(tmp_path).get(path).status_code == 404
+
+
+@pytest.mark.parametrize("text", ["=1+1", "+1", "-1", "@SUM(A1)", "\t=1", " =1", "\r=1"])
+def test_exported_csv_text_cannot_be_a_formula(tmp_path: Path, text: str) -> None:
+    holding = {"ticker": "SPY", "name": text, "market": "US", "currency": "USD", "account_type": "GENERAL"}
+    numbers = dict.fromkeys(
+        ["current_qty", "price_native", "price_base", "current_value_base", "current_weight_pct", "target_weight_pct"]
+        + ["target_value_base", "trade_amount_native", "trade_amount_base", "post_value_base", "post_weight_pct"],
+        1.0,
+    )
+    action = {**holding, **numbers, "ticker": text, "drift_pct": -2.5, "delta_shares": -3, "action": "SELL"}
+    totals = dict.fromkeys(
+        ["fx_usdkrw", "current_holdings_value", "additional_cash", "total_portfolio_budget", "estimated_cash_remaining"], 1.0
+    )
+    body = {"base_currency": "KRW", "buy_only": False, **totals, "actions": [action]}
+    res = visitor_client(tmp_path).post("/api/export/rebalance-csv", json=body)
+    row = list(csv.reader(io.StringIO(res.content.decode("utf-8-sig"), newline="")))[1]
+    assert row[0] == row[1] == "'" + text
+    assert "-2.5" in row and "-3" in row  # numbers stay numbers
+
+
+def test_health_tells_visitors_nothing_about_the_server(tmp_path: Path, toss: FakeToss) -> None:
+    client = visitor_client(tmp_path)
+    client.app.state.market.get_latest_usdkrw = lambda: 1400.0
+    res = client.get("/api/health")
+    assert res.json()["fx_usdkrw"] == 1400.0 and "gemini" in res.json()["ai_providers"]
+    assert "toss" not in res.json()
+    assert str(tmp_path) not in res.text and "/bin/" not in res.text
+
+
+def assert_reveals_no_pc_details(text: str) -> None:
+    assert socket.gethostname() not in text
+    assert "/opt/secret" not in text
+    assert str(Path.home()) not in text
+
+
+@pytest.fixture
+def pc_with_clis(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(client_bridge, "resolve_gemini_command", lambda: ["/opt/secret/gemini"])
+    monkeypatch.setattr(client_bridge, "resolve_claude_command", lambda: None)
+    monkeypatch.setenv("PORTFOLIOLAB_TOSS_CONFIG", str(Path.home() / ".portfoliolab" / "missing-in-tests.json"))
+
+
+def test_local_bridge_reveals_no_pc_details(bridge_port: int, pc_with_clis: None) -> None:
+    status, text = bridge_call(bridge_port, "/health")
+    body = json.loads(text)
+    assert status == 200 and body["ai_providers"]["gemini"]["available"] is True
+    assert body["toss"]["config_path"] == "~/.portfoliolab/missing-in-tests.json"
+    assert_reveals_no_pc_details(text)
+
+
+def test_bridge_registers_without_pc_details(pc_with_clis: None, monkeypatch: pytest.MonkeyPatch) -> None:
+    state = client_bridge.BridgeState("https://lab.example.com", set(), False)
+    sent: list[dict] = []
+
+    def fake_http(url: str, payload: dict | None = None, **_kw: object) -> tuple[int, dict]:
+        sent.append(payload or {})
+        state.stop_event.set()
+        return 503, {}
+
+    monkeypatch.setattr(client_bridge, "_http_json", fake_http)
+    client_bridge.run_relay_loop(state)
+    assert sent[0]["ai_providers"]["gemini"]["available"] is True
+    assert_reveals_no_pc_details(json.dumps(sent[0], ensure_ascii=False))
+
+
+def test_server_drops_pc_details_sent_by_older_bridges(tmp_path: Path) -> None:
+    app = create_app(db_path=tmp_path / "t.db")
+    client = TestClient(app)
+    body = {"hostname": "my-mac", "ai_providers": {"gemini": {"available": True, "command": "/opt/secret/gemini"}}}
+    code = client.post("/api/cli-bridge/register", json=body).json()["pairing_code"]
+    status = client.get(f"/api/cli-bridge/status/{code}", headers={"X-Bridge-Token": app.state.bridge_hub.issue_token(code)})
+    assert status.json()["ai_providers"]["gemini"]["available"] is True
+    assert "my-mac" not in status.text and "/opt/secret" not in status.text

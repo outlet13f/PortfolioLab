@@ -17,7 +17,13 @@ from pydantic import BaseModel
 from portfoliolab.ai_advisor import AIAdvisorService, get_cli_availability
 from portfoliolab.bridge_hub import CLIBridgeHub
 from portfoliolab.catalog import get_presets, infer_instrument
-from portfoliolab.client_bridge import APPROVAL_TIMEOUT_SEC, get_toss_status, handle_toss_action, is_loopback_host
+from portfoliolab.client_bridge import (
+    APPROVAL_TIMEOUT_SEC,
+    DEFAULT_LOCAL_PORT,
+    get_toss_status,
+    handle_toss_action,
+    is_loopback_host,
+)
 from portfoliolab.discovery import PortfolioDiscoveryService
 from portfoliolab.evidence import PresetEvidenceService
 from portfoliolab.exporter import render_portfolio_markdown, render_rebalance_csv
@@ -74,6 +80,28 @@ _APPROVED_TOSS_TIMEOUT_SEC = APPROVAL_TIMEOUT_SEC + 150.0
 _PAIR_TIMEOUT_SEC = APPROVAL_TIMEOUT_SEC + 10.0
 _DEFAULT_AI_DAILY_LIMIT = 200
 _DAY_SEC = 86_400.0
+
+# The page loads only its own files and talks only to this server and the bridge on the visitor's PC.
+# Inline styles are needed by the plan preview, a sandboxed frame without scripts that inherits this policy.
+_SECURITY_HEADERS = {
+    "Content-Security-Policy": "; ".join(
+        [
+            "default-src 'none'",
+            "script-src 'self'",
+            "style-src 'self' 'unsafe-inline'",
+            "img-src 'self' data:",
+            "font-src 'self'",
+            f"connect-src 'self' http://127.0.0.1:{DEFAULT_LOCAL_PORT}",
+            "form-action 'self'",
+            "base-uri 'none'",
+            "frame-ancestors 'none'",
+        ]
+    ),
+    "X-Frame-Options": "DENY",
+    "X-Content-Type-Options": "nosniff",
+    "Referrer-Policy": "same-origin",
+    "Permissions-Policy": "camera=(), microphone=(), geolocation=()",
+}
 
 
 def _ai_daily_limit() -> int:
@@ -140,6 +168,10 @@ def create_app(db_path: Path | str | None = None) -> FastAPI:
         title="PortfolioLab API",
         version="0.1.0",
         description="AI-assisted KR/US Stock & ETF Portfolio Architect, Quantitative Backtester, and Rebalancer",
+        # The generated docs page runs scripts from a CDN on the origin that holds the visitor's data
+        docs_url=None,
+        redoc_url=None,
+        openapi_url=None,
     )
 
     limiter = RateLimiter()
@@ -157,6 +189,19 @@ def create_app(db_path: Path | str | None = None) -> FastAPI:
             return JSONResponse({"detail": detail}, status_code=429, headers={"Retry-After": str(wait_sec)})
         return await call_next(request)
 
+    # Added last, so it also covers responses from the checks above
+    @app.middleware("http")
+    async def add_security_headers(
+        request: Request, call_next: Callable[[Request], Awaitable[Response]]
+    ) -> Response:
+        response = await call_next(request)
+        response.headers.update(_SECURITY_HEADERS)
+        if request.headers.get("x-forwarded-proto", request.url.scheme).split(",")[0].strip() == "https":
+            response.headers["Strict-Transport-Security"] = "max-age=31536000"
+        if request.url.path.startswith("/api/"):
+            response.headers["Cache-Control"] = "no-store"
+        return response
+
     app.state.storage = storage
     app.state.market = market
     app.state.quant = quant
@@ -166,13 +211,13 @@ def create_app(db_path: Path | str | None = None) -> FastAPI:
     app.state.evidence = evidence
 
     @app.get("/api/health")
-    def health() -> dict:
-        return {
+    def health(request: Request) -> dict:
+        res = {
             "status": "ok",
             "ai_providers": get_cli_availability(),
-            "toss": get_toss_status(),
             "fx_usdkrw": market.get_latest_usdkrw(),
         }
+        return {**res, "toss": get_toss_status()} if _is_this_machine(request) else res
 
     @app.post("/api/market/refresh", response_model=MarketRefreshResponse)
     def refresh_market_prices(req: MarketRefreshRequest) -> MarketRefreshResponse:
@@ -330,7 +375,6 @@ def create_app(db_path: Path | str | None = None) -> FastAPI:
         try:
             reg = bridge_hub.register(
                 platform=req.platform,
-                hostname=req.hostname,
                 ai_providers=req.ai_providers,
                 toss=req.toss,
                 preferred_code=req.preferred_code,

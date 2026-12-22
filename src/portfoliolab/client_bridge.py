@@ -32,6 +32,8 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+from datetime import datetime, timedelta, timezone
+from decimal import ROUND_DOWN, Decimal
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -50,6 +52,8 @@ _KR_SYMBOL_RE = re.compile(r"\d[0-9A-Z]{5}")
 _REQUEST_ID_RE = re.compile(r"[A-Za-z0-9_-]{8,64}")
 _CONFIRM_NUMBER_RE = re.compile(r"[0-9]{4}")
 _APPROVAL_LOCK = threading.Lock()
+# Toss stops taking fractional orders this long before the regular session ends
+_FRACTIONAL_CUTOFF = timedelta(hours=1)
 
 
 def is_loopback_host(host_header: str | None) -> bool:
@@ -283,6 +287,16 @@ def detect_local_clis() -> dict:
     }
 
 
+def shareable_pc_info() -> dict:
+    """What the web page needs to know about this PC: no host name and no file paths of its programs."""
+    info = detect_local_clis()
+    return {
+        "platform": info["platform"],
+        "ai_providers": {name: {"available": cli["available"]} for name, cli in info["ai_providers"].items()},
+        "toss": info["toss"],
+    }
+
+
 def _run_gemini(prompt: str, model: str, timeout_sec: int) -> tuple[str | None, str]:
     base_cmd = resolve_gemini_command()
     if not base_cmd:
@@ -415,6 +429,14 @@ def invoke_local_cli(
 # ==================== TOSS SECURITIES OPEN API CLIENT (LOCAL PC ONLY) ====================
 
 
+def _display_path(path: Path) -> str:
+    """The path without the home folder, whose name is usually the person's own."""
+    try:
+        return "~/" + path.relative_to(Path.home()).as_posix()
+    except ValueError:
+        return str(path)
+
+
 def get_toss_config_path() -> Path:
     custom = os.environ.get("PORTFOLIOLAB_TOSS_CONFIG", "").strip()
     if custom:
@@ -483,7 +505,7 @@ def load_toss_credentials() -> dict:
 
     base_url = (env_url or file_url or DEFAULT_TOSS_BASE_URL).rstrip("/")
     configured = bool(client_id and client_secret)
-    source = "환경변수(TOSS_CLIENT_ID)" if (env_id and env_sec) else (str(cfg_path) if configured else "")
+    source = "환경변수(TOSS_CLIENT_ID)" if (env_id and env_sec) else (_display_path(cfg_path) if configured else "")
 
     hint = ""
     if client_id:
@@ -498,7 +520,7 @@ def load_toss_credentials() -> dict:
         "max_order_krw": DEFAULT_MAX_ORDER_KRW if max_order_krw is None else max_order_krw,
         "base_url": base_url,
         "source": source,
-        "config_path": str(cfg_path),
+        "config_path": _display_path(cfg_path),
     }
 
 
@@ -600,6 +622,70 @@ def _account_label(accounts: list[dict], seq: int) -> str:
     return next((_printable(a["label"], 80) for a in accounts if a["account_seq"] == seq), f"#{seq}")
 
 
+def _plain_decimal(value: Decimal) -> str:
+    text = f"{value:f}"
+    return text.rstrip("0").rstrip(".") if "." in text else text
+
+
+def _order_size(item: dict, sym: str, side: str, order_type: str, is_kr: bool, price: float) -> dict:
+    """The one size an order has: whole shares, dollars to buy for, or a fraction of shares to sell."""
+    shares, amount, fraction = (
+        Decimal(str(_parse_num(item.get(key), 0.0))) for key in ("quantity", "order_amount", "fractional_quantity")
+    )
+    if amount <= 0 and fraction <= 0:
+        if shares < 1 or shares != shares.to_integral_value():
+            raise ValueError(f"{sym}: 주문 수량은 1주 이상 정수여야 합니다.")
+        count = int(shares)
+        return {"payload": {"quantity": str(count)}, "quantity": count, "native": price * count, "label": f"{count}주"}
+
+    if shares != 0 or (amount > 0 and fraction > 0):
+        raise ValueError(f"{sym}: 주문 수량, 주문 금액, 소수점 수량 중 하나만 지정해야 합니다.")
+    if is_kr or order_type != "MARKET":
+        raise ValueError(f"{sym}: 소수점 주문은 미국 주식 시장가로만 할 수 있습니다.")
+    if max(amount, fraction) > 1_000_000_000:
+        raise ValueError(f"{sym}: 주문 금액 또는 수량이 너무 큽니다.")
+    step = Decimal("0.000001")
+    if amount > 0:
+        dollars = amount.quantize(Decimal("0.01"), rounding=ROUND_DOWN)
+        if side != "BUY" or dollars <= 0:
+            raise ValueError(f"{sym}: 금액 주문은 0.01달러 이상 매수에만 쓸 수 있습니다.")
+        estimate = _plain_decimal((dollars / Decimal(str(price))).quantize(step, rounding=ROUND_DOWN))
+        return {
+            "payload": {"orderAmount": str(dollars)},
+            "quantity": 0,
+            "native": float(dollars),
+            "label": f"${dollars:,.2f}어치 (약 {estimate}주)",
+        }
+    if side != "SELL" or fraction != fraction.quantize(step, rounding=ROUND_DOWN):
+        raise ValueError(f"{sym}: 소수점 수량은 매도에만, 소수점 6자리까지 쓸 수 있습니다.")
+    text = _plain_decimal(fraction)
+    return {
+        "payload": {"quantity": text},
+        "quantity": float(fraction),
+        "native": price * float(fraction),
+        "label": f"{text}주",
+    }
+
+
+def _order_result(p: dict, status: str, message: str, order_id: str = "") -> dict:
+    return {
+        "symbol": p["symbol"],
+        "name": p["name"],
+        "side": p["side"],
+        "order_type": p["order_type"],
+        "quantity": p["quantity"],
+        "size_label": p["size_label"],
+        "price": p["formatted_price"] or "시장가",
+        "currency": p["currency"],
+        "est_amount_native": p["est_amount_native"],
+        "status": status,
+        "order_id": order_id,
+        "client_order_id": p["toss_payload"]["clientOrderId"],
+        "message": message,
+        "toss_payload": p["toss_payload"],
+    }
+
+
 def _approval_lines(account: str, prepared: list[dict], gross_krw: float, max_total_krw: float) -> list[str]:
     lines = [f"계좌: {account}"]
     for p in prepared:
@@ -609,7 +695,7 @@ def _approval_lines(account: str, prepared: list[dict], gross_krw: float, max_to
             if p["formatted_price"]
             else f"시장가 (웹이 보낸 참고가 {p['reference_price']:,.2f} {p['currency']}, 실제 체결가는 다를 수 있음)"
         )
-        lines.append(f"{side} {p['symbol']} {p['name']} {p['quantity']}주 · {price}")
+        lines.append(f"{side} {p['symbol']} {p['name']} {p['size_label']} · {price}")
     lines.append(f"합계 약 {gross_krw:,.0f}원 (내 PC 한도 {max_total_krw:,.0f}원)")
     return lines
 
@@ -851,6 +937,7 @@ class TossBrokerClient:
         for o in items:
             if not isinstance(o, dict):
                 continue
+            execution = o.get("execution") if isinstance(o.get("execution"), dict) else {}
             orders_out.append(
                 {
                     "order_id": str(o.get("orderId") or o.get("id") or ""),
@@ -861,7 +948,9 @@ class TossBrokerClient:
                     "order_type": str(o.get("orderType") or ""),
                     "status": str(o.get("status") or st),
                     "quantity": _parse_num(o.get("quantity"), 0.0),
-                    "filled_quantity": _parse_num(o.get("filledQuantity") or o.get("executedQuantity"), 0.0),
+                    "filled_quantity": _parse_num(execution.get("filledQuantity") or o.get("filledQuantity"), 0.0),
+                    "average_filled_price": _parse_num(execution.get("averageFilledPrice"), 0.0),
+                    "order_amount": _parse_num(o.get("orderAmount"), 0.0),
                     "price": _parse_num(o.get("price"), 0.0),
                 }
             )
@@ -888,6 +977,21 @@ class TossBrokerClient:
             payload={},
         )
         return {"ok": True, "order_id": oid, "selected_account_seq": seq, "raw": res.get("result", res)}
+
+    def _fractional_hours(self, creds: dict) -> tuple[bool, str]:
+        """Whether Toss takes fractional orders now, and the current or next period in which it does."""
+        result = self._api_request(creds, "/api/v1/market-calendar/US").get("result") or {}
+        periods = []
+        for key in ("previousBusinessDay", "today", "nextBusinessDay"):
+            session = (result.get(key) or {}).get("regularMarket")
+            if session:  # None on holidays
+                start, end = (datetime.fromisoformat(session[k]) for k in ("startTime", "endTime"))
+                periods.append((start, end - _FRACTIONAL_CUTOFF))
+        now = datetime.now(timezone.utc)
+        for start, end in sorted(periods):
+            if now < end:
+                return start <= now, f"{start:%m/%d %H:%M} ~ {end:%m/%d %H:%M} (한국시간)"
+        return False, "토스 앱에서 확인해 주세요"
 
     def execute_orders(self, req_data: dict) -> dict:
         dry_run = bool(req_data.get("dry_run", True))
@@ -928,7 +1032,6 @@ class TossBrokerClient:
             sym = _normalize_toss_symbol(str(item.get("symbol") or item.get("ticker") or ""))
             side = str(item.get("side") or "").upper()
             order_type = str(item.get("order_type") or item.get("orderType") or "LIMIT").upper()
-            qty_int = int(round(_parse_num(item.get("quantity"), 0.0)))
             raw_px = _parse_num(item.get("price"), 0.0)
             says_kr = str(item.get("market") or "").upper() == "KR"
             is_kr = bool(re.fullmatch(r"\d{6}", sym)) or says_kr
@@ -942,14 +1045,13 @@ class TossBrokerClient:
                 raise ValueError(f"{sym}: 매매 구분(side)은 BUY 또는 SELL이어야 합니다.")
             if order_type not in ("LIMIT", "MARKET"):
                 raise ValueError(f"{sym}: 주문 유형(orderType)은 LIMIT 또는 MARKET이어야 합니다.")
-            if qty_int < 1:
-                raise ValueError(f"{sym}: 주문 수량은 1주 이상 정수여야 합니다.")
             if raw_px <= 0:
                 raise ValueError(f"{sym}: 0보다 큰 주문 단가(시장가는 한도 계산용 참고 가격)가 필요합니다.")
 
             formatted_px = format_toss_limit_price(raw_px, mkt, is_etf=is_etf) if order_type == "LIMIT" else None
             eff_px = float(formatted_px) if formatted_px is not None else raw_px
-            est_native = eff_px * qty_int
+            size = _order_size(item, sym, side, order_type, is_kr, eff_px)
+            est_native = size["native"]
             est_krw = est_native if cur == "KRW" else est_native * fx_rate
             gross_krw += est_krw
             if cur == "KRW":
@@ -961,7 +1063,7 @@ class TossBrokerClient:
                 "symbol": sym,
                 "side": side,
                 "orderType": order_type,
-                "quantity": str(qty_int),
+                **size["payload"],
             }
             if formatted_px is not None:
                 toss_payload["price"] = formatted_px
@@ -974,7 +1076,9 @@ class TossBrokerClient:
                     "currency": cur,
                     "side": side,
                     "order_type": order_type,
-                    "quantity": qty_int,
+                    "quantity": size["quantity"],
+                    "size_label": size["label"],
+                    "is_fractional": _parse_num(item.get("quantity"), 0.0) == 0,
                     "formatted_price": formatted_px,
                     "reference_price": eff_px,
                     "est_amount_native": round(est_native, 2 if cur == "USD" else 0),
@@ -1011,6 +1115,10 @@ class TossBrokerClient:
                     avail_krw = self._get_buying_power(creds, seq, "KRW")
                     avail_usd = self._get_buying_power(creds, seq, "USD")
                     warnings_list: list[str] = []
+                    if any(p["is_fractional"] for p in prepared):
+                        is_open, period = self._fractional_hours(creds)
+                        if not is_open:
+                            warnings_list.append(f"소수점 주문은 지금 접수되지 않습니다. 접수 시간: {period}")
                     if net_need_krw > avail_krw + 1:
                         warnings_list.append(
                             f"원화 순매수 필요액(₩{net_need_krw:,.0f})이 현재 원화 매수가능금액(₩{avail_krw:,.0f})보다 큽니다"
@@ -1034,21 +1142,7 @@ class TossBrokerClient:
                 )
 
             results = [
-                {
-                    "symbol": p["symbol"],
-                    "name": p["name"],
-                    "side": p["side"],
-                    "order_type": p["order_type"],
-                    "quantity": p["quantity"],
-                    "price": p["formatted_price"] or "시장가",
-                    "currency": p["currency"],
-                    "est_amount_native": p["est_amount_native"],
-                    "status": "DRY_RUN_OK",
-                    "order_id": "",
-                    "client_order_id": p["toss_payload"]["clientOrderId"],
-                    "message": "가상 검증 통과 (실제 주문 미전송)",
-                    "toss_payload": p["toss_payload"],
-                }
+                _order_result(p, "DRY_RUN_OK", "가상 검증 통과 (실제 주문 미전송)")
                 for p in prepared
             ]
             return {
@@ -1095,6 +1189,13 @@ class TossBrokerClient:
     ) -> dict:
         seq, _, accounts = self._resolve_account(creds, req_seq)
         resolved_seq = seq
+        if any(p["is_fractional"] for p in prepared):
+            is_open, period = self._fractional_hours(creds)
+            if not is_open:
+                raise ValueError(
+                    f"소수점 주문은 미국 정규장에만 접수됩니다. 접수 시간: {period}. "
+                    "아무 주문도 보내지 않았습니다. 1주 단위 주문만 먼저 보내려면 소수점 주문의 선택을 해제하세요."
+                )
         _require_approval(_approval_lines(_account_label(accounts, seq), prepared, gross_krw, max_total_krw))
         results = []
         sell_failed = False
@@ -1105,23 +1206,7 @@ class TossBrokerClient:
         for i, p in enumerate(prepared):
             if p["side"] == "BUY" and sell_failed and halt_on_sell_err:
                 skipped_count += 1
-                results.append(
-                    {
-                        "symbol": p["symbol"],
-                        "name": p["name"],
-                        "side": p["side"],
-                        "order_type": p["order_type"],
-                        "quantity": p["quantity"],
-                        "price": p["formatted_price"] or "시장가",
-                        "currency": p["currency"],
-                        "est_amount_native": p["est_amount_native"],
-                        "status": "SKIPPED",
-                        "order_id": "",
-                        "client_order_id": p["toss_payload"]["clientOrderId"],
-                        "message": "선행 매도 주문 실패로 예수금 부족 방지를 위해 매수 주문을 자동 중단했습니다.",
-                        "toss_payload": p["toss_payload"],
-                    }
-                )
+                results.append(_order_result(p, "SKIPPED", "선행 매도 주문 실패로 예수금 부족 방지를 위해 매수 주문을 자동 중단했습니다."))
                 continue
 
             if i > 0:
@@ -1141,23 +1226,7 @@ class TossBrokerClient:
                 if isinstance(inner, dict):
                     ord_id = str(inner.get("orderId") or inner.get("id") or "")
                 submitted_count += 1
-                results.append(
-                    {
-                        "symbol": p["symbol"],
-                        "name": p["name"],
-                        "side": p["side"],
-                        "order_type": p["order_type"],
-                        "quantity": p["quantity"],
-                        "price": p["formatted_price"] or "시장가",
-                        "currency": p["currency"],
-                        "est_amount_native": p["est_amount_native"],
-                        "status": "SUBMITTED",
-                        "order_id": ord_id,
-                        "client_order_id": p["toss_payload"]["clientOrderId"],
-                        "message": f"토스증권 주문 접수 완료{f' (#{ord_id})' if ord_id else ''}",
-                        "toss_payload": p["toss_payload"],
-                    }
-                )
+                results.append(_order_result(p, "SUBMITTED", f"토스증권 주문 접수 완료{f' (#{ord_id})' if ord_id else ''}", ord_id))
             except Exception as exc:
                 message = str(exc)
                 if not isinstance(exc, RuntimeError):  # no HTTP answer: the order may have been accepted
@@ -1165,23 +1234,7 @@ class TossBrokerClient:
                 failed_count += 1
                 if p["side"] == "SELL":
                     sell_failed = True
-                results.append(
-                    {
-                        "symbol": p["symbol"],
-                        "name": p["name"],
-                        "side": p["side"],
-                        "order_type": p["order_type"],
-                        "quantity": p["quantity"],
-                        "price": p["formatted_price"] or "시장가",
-                        "currency": p["currency"],
-                        "est_amount_native": p["est_amount_native"],
-                        "status": "FAILED",
-                        "order_id": "",
-                        "client_order_id": p["toss_payload"]["clientOrderId"],
-                        "message": message,
-                        "toss_payload": p["toss_payload"],
-                    }
-                )
+                results.append(_order_result(p, "FAILED", message))
 
         return {
             "ok": failed_count == 0,
@@ -1339,7 +1392,6 @@ def make_http_handler(state: BridgeState) -> type[BaseHTTPRequestHandler]:
                 return
 
             if self.path.startswith("/health"):
-                info = detect_local_clis()
                 self._write_json(
                     200,
                     {
@@ -1348,7 +1400,7 @@ def make_http_handler(state: BridgeState) -> type[BaseHTTPRequestHandler]:
                         "pairing_code": state.pairing_code,
                         "relay_connected": state.relay_connected,
                         "server_url": state.server_url,
-                        **info,
+                        **shareable_pc_info(),
                     },
                 )
                 return
@@ -1452,7 +1504,7 @@ def run_relay_loop(state: BridgeState, preferred_code: str = "") -> None:
         if not bridge_secret:
             try:
                 reg_payload = {
-                    **detect_local_clis(),
+                    **shareable_pc_info(),
                     "preferred_code": current_code,
                 }
                 status, data = _http_json(

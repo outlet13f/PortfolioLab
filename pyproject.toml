@@ -40,6 +40,10 @@ pythonpath = ["src"]
 line-length = 115
 target-version = "py312"
 
+[tool.ruff.per-file-target-version]
+# Visitors run this file with whatever python3 their PC has
+"src/portfoliolab/client_bridge.py" = "py39"
+
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP", "B"]
 ignore = ["B008", "E501"]

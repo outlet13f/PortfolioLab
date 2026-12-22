@@ -109,20 +109,20 @@ def get_cli_availability() -> dict[str, dict]:
     return {
         "gemini": {
             "available": gem_cmd is not None or has_api_key,
-            "command": " ".join(gem_cmd) if gem_cmd else ("Gemini API (GEMINI_API_KEY)" if has_api_key else ""),
+            "cli": gem_cmd is not None,
             "api_key": has_api_key,
             "models": GEMINI_MODEL_OPTIONS,
             "default_model": "gemini-3-flash",
         },
         "claude": {
             "available": cld_cmd is not None,
-            "command": " ".join(cld_cmd) if cld_cmd else "",
+            "cli": cld_cmd is not None,
             "models": CLAUDE_MODEL_OPTIONS,
             "default_model": "sonnet",
         },
         "rule": {
             "available": True,
-            "command": "built-in quantitative rule architect",
+            "cli": False,
             "models": [],
             "default_model": "",
         },

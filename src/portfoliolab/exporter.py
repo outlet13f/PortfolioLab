@@ -5,6 +5,7 @@ import io
 from datetime import datetime
 
 from portfoliolab.models import BacktestResponse, PortfolioRecord, RebalanceResponse, SimulationResponse
+from portfoliolab.rebalance import format_signed_shares
 
 
 def render_portfolio_markdown(
@@ -80,7 +81,7 @@ def render_portfolio_markdown(
         for act in rebalance.actions + rebalance.unmapped_holdings:
             lines.append(
                 f"| `{act.ticker}` | {act.name} | {act.current_qty:g} | {act.current_weight_pct:.2f}% | "
-                f"{act.target_weight_pct:.2f}% | **{act.action}** | **{act.delta_shares:+d}주** | "
+                f"{act.target_weight_pct:.2f}% | **{act.action}** | **{format_signed_shares(act.delta_shares)}주** | "
                 f"{cur_sym}{act.trade_amount_base:,.0f} | {act.post_weight_pct:.2f}% |"
             )
 
@@ -172,6 +173,11 @@ def render_portfolio_markdown(
     return "\n".join(lines)
 
 
+def _csv_text(value: str) -> str:
+    """A spreadsheet runs text that starts like a formula; a leading apostrophe makes it plain text."""
+    return f"'{value}" if value.lstrip().startswith(("=", "+", "-", "@")) else value
+
+
 def render_rebalance_csv(rebalance: RebalanceResponse) -> str:
     buf = io.StringIO()
     writer = csv.writer(buf)
@@ -196,8 +202,8 @@ def render_rebalance_csv(rebalance: RebalanceResponse) -> str:
     for act in rebalance.actions + rebalance.unmapped_holdings:
         writer.writerow(
             [
-                act.ticker,
-                act.name,
+                _csv_text(act.ticker),
+                _csv_text(act.name),
                 act.market,
                 act.currency,
                 act.current_qty,

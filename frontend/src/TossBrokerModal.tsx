@@ -50,6 +50,13 @@ export function roundKrxTickPreview(price: number, isEtf: boolean): number {
 interface StagedOrderRow extends TossOrderLineRequest {
   rowKey: string;
   enabled: boolean;
+  /** Which of the order's three size fields this row edits */
+  sizeField: 'quantity' | 'order_amount' | 'fractional_quantity';
+}
+
+function estimateNative(row: StagedOrderRow): number {
+  if (row.sizeField === 'order_amount') return row.order_amount;
+  return row[row.sizeField] * Math.max(0, row.price);
 }
 
 function buildStagedOrders(rebalanceRes: RebalanceResponse | null): StagedOrderRow[] {
@@ -59,7 +66,7 @@ function buildStagedOrders(rebalanceRes: RebalanceResponse | null): StagedOrderR
     ...rebalanceRes.unmapped_holdings,
   ];
   const actionable = allActions.filter(
-    (a) => (a.action === 'BUY' || a.action === 'SELL') && Math.abs(a.delta_shares) >= 1,
+    (a) => (a.action === 'BUY' || a.action === 'SELL') && a.delta_shares !== 0,
   );
   // SELL orders first so proceeds settle/free up buying power before BUY orders
   actionable.sort((a, b) => {
@@ -76,16 +83,26 @@ function buildStagedOrders(rebalanceRes: RebalanceResponse | null): StagedOrderR
     const defaultPx = isKr
       ? roundKrxTickPreview(rawPx, isEtf)
       : Number(rawPx.toFixed(rawPx >= 1 ? 2 : 4));
+    const shares = Math.abs(act.delta_shares);
+    let sizeField: StagedOrderRow['sizeField'] = 'quantity';
+    if (rebalanceRes.fractional_us && !isKr) {
+      // Toss buys fractions by amount and sells them by quantity
+      if (act.action === 'BUY') sizeField = 'order_amount';
+      else if (!Number.isInteger(shares)) sizeField = 'fractional_quantity';
+    }
     return {
       rowKey: `${act.ticker}-${act.action}-${idx}`,
+      sizeField,
       enabled: true,
       symbol: act.ticker,
       name: act.name,
       market: isKr ? 'KR' : 'US',
       currency: isKr ? 'KRW' : 'USD',
       side: act.action === 'SELL' ? 'SELL' : 'BUY',
-      order_type: 'LIMIT',
-      quantity: Math.abs(Math.round(act.delta_shares)),
+      order_type: sizeField === 'quantity' ? 'LIMIT' : 'MARKET',
+      quantity: sizeField === 'quantity' ? shares : 0,
+      order_amount: sizeField === 'order_amount' ? Math.abs(act.trade_amount_native) : 0,
+      fractional_quantity: sizeField === 'fractional_quantity' ? shares : 0,
       price: defaultPx,
       is_etf: isEtf,
     };
@@ -225,7 +242,7 @@ export function TossBrokerModal({
   const effectiveFx = rebalanceRes?.fx_usdkrw || fxRate || 1380;
 
   const selectedOrders = useMemo(
-    () => stagedOrders.filter((o) => o.enabled && o.quantity >= 1),
+    () => stagedOrders.filter((o) => o.enabled && o[o.sizeField] > 0),
     [stagedOrders],
   );
 
@@ -233,7 +250,7 @@ export function TossBrokerModal({
     let sellKrw = 0;
     let buyKrw = 0;
     for (const o of selectedOrders) {
-      const amtNative = o.quantity * (o.price > 0 ? o.price : 0);
+      const amtNative = estimateNative(o);
       const amtKrw = o.currency === 'KRW' ? amtNative : amtNative * effectiveFx;
       if (o.side === 'SELL') sellKrw += amtKrw;
       else buyKrw += amtKrw;
@@ -325,7 +342,9 @@ export function TossBrokerModal({
         currency: o.currency,
         side: o.side,
         order_type: o.order_type,
-        quantity: Math.max(1, Math.round(o.quantity)),
+        quantity: o.quantity,
+        order_amount: o.order_amount,
+        fractional_quantity: o.fractional_quantity,
         price: o.price, // MARKET: only used to check the order limit
         is_etf: o.is_etf,
       }));
@@ -704,7 +723,7 @@ export function TossBrokerModal({
                     {
                       '--label-2': '"구분"',
                       '--label-3': '"주문유형"',
-                      '--label-4': '"주문수량(주)"',
+                      '--label-4': '"주문 수량·금액"',
                       '--label-5': '"주문단가"',
                       '--label-6': '"예상 주문금액"',
                     } as React.CSSProperties
@@ -718,14 +737,14 @@ export function TossBrokerModal({
                       <th scope="col">선택 · 종목</th>
                       <th scope="col">구분</th>
                       <th scope="col">주문유형</th>
-                      <th scope="col" className="num">주문수량(주)</th>
+                      <th scope="col" className="num">주문 수량·금액</th>
                       <th scope="col" className="num">주문단가</th>
                       <th scope="col" className="num">예상 주문금액</th>
                     </tr>
                   </thead>
                   <tbody>
                     {stagedOrders.map((row) => {
-                      const estNative = row.quantity * (row.price > 0 ? row.price : 0);
+                      const estNative = estimateNative(row);
                       return (
                         <tr key={row.rowKey} style={{ opacity: row.enabled ? 1 : 0.55 }}>
                           <th scope="row">
@@ -785,42 +804,54 @@ export function TossBrokerModal({
                             </span>
                           </td>
                           <td>
-                            <select
-                              name={`type_${row.rowKey}`}
-                              aria-label={`${row.symbol} 주문 유형`}
-                              value={row.order_type}
-                              style={{ minBlockSize: '36px', padding: '0.25rem 0.5rem', fontSize: '0.84rem', inlineSize: 'auto' }}
-                              onChange={(e) =>
-                                updateOrderRow(row.rowKey, {
-                                  order_type: e.target.value as 'LIMIT' | 'MARKET',
-                                })
-                              }
-                            >
-                              <option value="LIMIT">지정가 (LIMIT)</option>
-                              <option value="MARKET">시장가 (MARKET)</option>
-                            </select>
+                            {row.sizeField !== 'quantity' ? (
+                              <span className="badge">시장가 · 소수점</span>
+                            ) : (
+                              <select
+                                name={`type_${row.rowKey}`}
+                                aria-label={`${row.symbol} 주문 유형`}
+                                value={row.order_type}
+                                style={{ minBlockSize: '36px', padding: '0.25rem 0.5rem', fontSize: '0.84rem', inlineSize: 'auto' }}
+                                onChange={(e) =>
+                                  updateOrderRow(row.rowKey, {
+                                    order_type: e.target.value as 'LIMIT' | 'MARKET',
+                                  })
+                                }
+                              >
+                                <option value="LIMIT">지정가 (LIMIT)</option>
+                                <option value="MARKET">시장가 (MARKET)</option>
+                              </select>
+                            )}
                           </td>
                           <td className="num">
+                            {row.sizeField === 'order_amount' && '$ '}
                             <input
                               name={`qty_${row.rowKey}`}
                               type="number"
-                              min={1}
-                              step={1}
-                              aria-label={`${row.symbol} 주문 수량`}
-                              value={row.quantity}
+                              min={row.sizeField === 'quantity' ? 1 : 0}
+                              step={row.sizeField === 'quantity' ? 1 : row.sizeField === 'order_amount' ? 0.01 : 0.000001}
+                              aria-label={`${row.symbol} ${row.sizeField === 'order_amount' ? '주문 금액 (USD)' : '주문 수량'}`}
+                              value={row[row.sizeField]}
                               style={{
-                                inlineSize: '86px',
+                                inlineSize: row.sizeField === 'quantity' ? '86px' : '110px',
                                 minBlockSize: '36px',
                                 padding: '0.25rem 0.45rem',
                                 fontSize: '0.86rem',
                                 textAlign: 'end',
                               }}
-                              onChange={(e) =>
+                              onChange={(e) => {
+                                const value = Number(e.target.value) || 0;
                                 updateOrderRow(row.rowKey, {
-                                  quantity: Math.max(1, Math.round(Number(e.target.value) || 1)),
-                                })
-                              }
+                                  [row.sizeField]:
+                                    row.sizeField === 'quantity' ? Math.max(1, Math.round(value)) : Math.max(0, value),
+                                });
+                              }}
                             />
+                            {row.sizeField === 'order_amount' && row.price > 0 && (
+                              <div style={{ fontSize: '0.74rem', color: 'var(--text-muted)' }}>
+                                약 {(row.order_amount / row.price).toFixed(4)}주
+                              </div>
+                            )}
                           </td>
                           <td className="num">
                             {row.order_type === 'MARKET' ? (
@@ -861,6 +892,13 @@ export function TossBrokerModal({
                   </tbody>
                 </table>
               </div>
+
+              {stagedOrders.some((o) => o.sizeField !== 'quantity') && (
+                <p className="cli-connect-box" style={{ fontSize: '0.83rem' }}>
+                  소수점 주문은 <strong>시장가</strong>라 실제 체결 가격이 달라질 수 있고, <strong>미국 정규장 시작부터 종료 1시간 전까지만</strong>{' '}
+                  접수됩니다. 가상 검증을 하면 지금 접수되는지 알려 드립니다.
+                </p>
+              )}
 
               {/* Safety Guard Settings */}
               <fieldset className="radio-fieldset" style={{ background: 'var(--surface-muted)' }}>
@@ -969,7 +1007,7 @@ export function TossBrokerModal({
                         }}
                       >
                         <span>
-                          <strong>{r.side}</strong> {r.symbol} ({r.name}) · <strong>{r.quantity}주</strong> @{' '}
+                          <strong>{r.side}</strong> {r.symbol} ({r.name}) · <strong>{r.size_label ?? `${r.quantity}주`}</strong> @{' '}
                           {r.currency === 'KRW' && r.price !== '시장가'
                             ? `₩${Number(r.price).toLocaleString('ko-KR')}`
                             : r.currency === 'USD' && r.price !== '시장가'
@@ -1248,9 +1286,12 @@ export function TossBrokerModal({
                         {ord.side} · {ord.order_type}
                       </td>
                       <td className="num">
-                        {ord.quantity}주 / <strong>{ord.filled_quantity}주</strong>
+                        {ord.order_amount ? `$${ord.order_amount}어치` : `${ord.quantity}주`} / <strong>{ord.filled_quantity}주</strong>
                       </td>
-                      <td className="num">{ord.price > 0 ? ord.price.toLocaleString('ko-KR') : '시장가'}</td>
+                      <td className="num">
+                        {ord.price > 0 ? ord.price.toLocaleString('ko-KR') : '시장가'}
+                        {ord.average_filled_price ? ` (평균 체결 ${ord.average_filled_price.toLocaleString('ko-KR')})` : ''}
+                      </td>
                       <td>
                         <div style={{ display: 'flex', alignItems: 'center', gap: '0.45rem' }}>
                           <span className="badge">{ord.status}</span>

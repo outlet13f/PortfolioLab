@@ -20,6 +20,12 @@ TICKER_HEADERS = {"ticker", "symbol", "code", "종목코드", "단축코드", "�
 NAME_HEADERS = {"name", "종목명", "상품명", "종목"}
 QTY_HEADERS = {"quantity", "qty", "shares", "보유수량", "잔고수량", "수량", "결제잔고"}
 COST_HEADERS = {"avg_cost", "average_cost", "cost", "price", "평균단가", "매입단가", "평단가", "매수평균가"}
+# Toss accepts fractional quantities down to six decimals
+FRACTION_STEPS = 1_000_000
+# Part of a fractional buy left as cash, so that fees and a price rise do not make the last order fail
+FRACTIONAL_BUY_RESERVE = 0.005
+MIN_FRACTIONAL_TRADE_USD = 1.0
+
 ACCOUNT_HEADERS = {"account", "account_type", "계좌", "계좌유형", "계좌구분"}
 
 
@@ -107,6 +113,15 @@ def parse_holdings_csv(raw_bytes: bytes) -> list[HoldingItem]:
     return parsed
 
 
+def format_signed_shares(shares: float) -> str:
+    return f"{shares:+.6f}".rstrip("0").rstrip(".")
+
+
+def _floor_fraction(shares: float) -> float:
+    # The tolerance undoes binary rounding, e.g. 5.123456 * 1e6 = 5123455.999...
+    return math.floor(shares * FRACTION_STEPS + 1e-3) / FRACTION_STEPS
+
+
 class RebalanceCalculator:
     def __init__(self, market: MarketDataService) -> None:
         self.market = market
@@ -160,7 +175,15 @@ class RebalanceCalculator:
         if total_budget <= 0:
             raise ValueError("보유 자산 평가액과 추가 납입금의 합계가 0보다 커야 리밸런싱을 계산할 수 있습니다.")
 
-        delta_shares_map: dict[str, int] = {tk: 0 for tk in all_tickers}
+        delta_shares_map: dict[str, float] = {tk: 0 for tk in all_tickers}
+        fractional = {tk for tk in all_tickers if req.fractional_us and meta_map[tk][1:] == ("US", "USD")}
+
+        def _shares_for(tk: str, value_base: float, is_buy: bool) -> float:
+            """Shares worth at most value_base: whole ones, or fractions where the broker supports them."""
+            if tk not in fractional:
+                return int(math.floor(value_base / prices_base[tk]))
+            shares = _floor_fraction(value_base * (1 - FRACTIONAL_BUY_RESERVE if is_buy else 1) / prices_base[tk])
+            return shares if shares * prices_native[tk] >= MIN_FRACTIONAL_TRADE_USD else 0
 
         if req.buy_only:
             # Buy-only mode: never sell; allocate req.additional_cash greedily to the most under-weight target tickers
@@ -175,14 +198,14 @@ class RebalanceCalculator:
             if cash_pool > 0 and shortfall_sum > 0:
                 for tk in target_tickers:
                     alloc_cash = cash_pool * (shortfalls[tk] / shortfall_sum)
-                    sh = int(math.floor(alloc_cash / prices_base[tk])) if prices_base[tk] > 0 else 0
+                    sh = _shares_for(tk, alloc_cash, is_buy=True) if prices_base[tk] > 0 else 0
                     if sh > 0:
                         delta_shares_map[tk] = sh
                 spent = sum(delta_shares_map[tk] * prices_base[tk] for tk in target_tickers)
                 rem = cash_pool - spent
                 # Greedy 1-share top-up with leftover cash for largest remaining drift
                 while True:
-                    affordable = [tk for tk in target_tickers if prices_base[tk] <= rem + 1e-6]
+                    affordable = [tk for tk in target_tickers if tk not in fractional and prices_base[tk] <= rem + 1e-6]
                     if not affordable:
                         break
                     best_tk = max(
@@ -208,12 +231,13 @@ class RebalanceCalculator:
                 if px_b <= 0:
                     continue
                 if tgt_w == 0.0:
-                    # Liquidate whole integer shares of non-target holding
-                    delta_shares_map[tk] = -int(math.floor(holdings_qty.get(tk, 0.0)))
+                    # Liquidate the non-target holding
+                    held = holdings_qty.get(tk, 0.0)
+                    delta_shares_map[tk] = -(_floor_fraction(held) if tk in fractional else int(math.floor(held)))
                 elif diff_val >= 0:
-                    delta_shares_map[tk] = int(math.floor(diff_val / px_b))
+                    delta_shares_map[tk] = _shares_for(tk, diff_val, is_buy=True)
                 else:
-                    delta_shares_map[tk] = -int(math.floor(abs(diff_val) / px_b))
+                    delta_shares_map[tk] = -_shares_for(tk, abs(diff_val), is_buy=False)
 
         net_trade_base = sum(delta_shares_map[tk] * prices_base[tk] for tk in all_tickers)
         cash_remaining = float(req.additional_cash) - net_trade_base
@@ -244,7 +268,7 @@ class RebalanceCalculator:
                 name=name,
                 market=mkt,  # type: ignore[arg-type]
                 currency=cur,
-                current_qty=round(cur_q, 4),
+                current_qty=round(cur_q, 6),
                 price_native=round(px_n, 2),
                 price_base=round(px_b, 2),
                 current_value_base=round(cur_val_b, 2),
@@ -272,6 +296,7 @@ class RebalanceCalculator:
             total_portfolio_budget=round(total_budget, 2),
             estimated_cash_remaining=round(cash_remaining, 2),
             buy_only=req.buy_only,
+            fractional_us=req.fractional_us,
             actions=actions,
             unmapped_holdings=unmapped,
         )

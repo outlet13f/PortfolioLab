@@ -226,6 +226,7 @@ export const api = {
     additional_cash: number;
     base_currency: CurrencyCode;
     buy_only: boolean;
+    fractional_us: boolean;
   }) =>
     requestJson<RebalanceResponse>('/api/rebalance', {
       method: 'POST',

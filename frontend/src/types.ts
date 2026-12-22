@@ -160,6 +160,7 @@ export interface RebalanceResponse {
   total_portfolio_budget: number;
   estimated_cash_remaining: number;
   buy_only: boolean;
+  fractional_us: boolean;
   actions: RebalanceAction[];
   unmapped_holdings: RebalanceAction[];
 }
@@ -227,7 +228,12 @@ export interface TossOrderLineRequest {
   currency: CurrencyCode;
   side: 'BUY' | 'SELL';
   order_type: 'LIMIT' | 'MARKET';
+  /** Whole shares; 0 when one of the two fractional sizes is used instead */
   quantity: number;
+  /** US market buy for this many dollars */
+  order_amount: number;
+  /** US market sell of a fractional number of shares */
+  fractional_quantity: number;
   price: number;
   is_etf: boolean;
 }
@@ -238,6 +244,7 @@ export interface TossOrderExecutionItem {
   side: 'BUY' | 'SELL';
   order_type: 'LIMIT' | 'MARKET';
   quantity: number;
+  size_label?: string;
   price: string;
   currency: CurrencyCode;
   est_amount_native: number;
@@ -270,6 +277,8 @@ export interface TossOrderRecord {
   status: string;
   quantity: number;
   filled_quantity: number;
+  average_filled_price?: number;
+  order_amount?: number;
   price: number;
 }
 
@@ -289,8 +298,8 @@ export interface TossCancelOrderResponse {
 }
 
 export interface ClientCLIProviderMap {
-  gemini?: { available: boolean; command: string };
-  claude?: { available: boolean; command: string };
+  gemini?: { available: boolean };
+  claude?: { available: boolean };
 }
 
 export interface BridgeStatusResponse {
@@ -300,7 +309,6 @@ export interface BridgeStatusResponse {
   paired: boolean;
   code: string;
   platform: string;
-  hostname: string;
   ai_providers: ClientCLIProviderMap;
   toss?: TossConfigStatus;
   last_seen_sec?: number | null;
@@ -318,7 +326,6 @@ export interface LocalhostBridgeHealth {
   relay_connected?: boolean;
   server_url?: string;
   platform: string;
-  hostname: string;
   ai_providers: ClientCLIProviderMap;
   toss?: TossConfigStatus;
 }
@@ -478,7 +485,8 @@ export interface HealthStatus {
     string,
     {
       available: boolean;
-      command: string;
+      /** The CLI itself is installed, not only an API key */
+      cli: boolean;
       api_key?: boolean;
       models?: ModelOption[];
       default_model?: string;

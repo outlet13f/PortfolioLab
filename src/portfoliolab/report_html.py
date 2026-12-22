@@ -17,6 +17,7 @@ from portfoliolab.models import (
     RebalanceResponse,
     SimulationResponse,
 )
+from portfoliolab.rebalance import format_signed_shares
 
 ASSET_CLASS_LABEL = {
     "US_EQUITY": "미국 주식",
@@ -252,7 +253,7 @@ def _rebalance_section(rb: RebalanceResponse, cur: CurrencyCode, no: int) -> str
     rows = "".join(
         f"<tr><td><strong>{_e(a.ticker)}</strong> {_e(a.name)}</td><td class='num'>{a.current_qty:g}</td>"
         f"<td class='num'>{a.current_weight_pct:.1f}%</td><td class='num'>{a.target_weight_pct:.1f}%</td>"
-        f"<td><strong>{ACTION_LABEL.get(a.action, a.action)}</strong></td><td class='num'>{a.delta_shares:+d}주</td>"
+        f"<td><strong>{ACTION_LABEL.get(a.action, a.action)}</strong></td><td class='num'>{format_signed_shares(a.delta_shares)}주</td>"
         f"<td class='num'>{money(a.trade_amount_base, cur)}</td><td class='num'>{a.post_weight_pct:.1f}%</td></tr>"
         for a in rb.actions + rb.unmapped_holdings
     )

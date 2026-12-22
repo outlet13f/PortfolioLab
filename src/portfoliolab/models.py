@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 AssetClass = Literal["US_EQUITY", "KR_EQUITY", "GLOBAL_EQUITY", "BOND", "GOLD_COMMODITY", "REIT", "CASH_SHORT"]
 MarketType = Literal["US", "KR"]
@@ -176,6 +176,7 @@ class RebalanceRequest(BaseModel):
     additional_cash: float = Field(0.0, ge=0.0, description="New cash added in base_currency")
     base_currency: CurrencyCode = "KRW"
     buy_only: bool = Field(False, description="If true, only allocate new cash / excess cash without selling")
+    fractional_us: bool = Field(False, description="Trade US stocks in fractions of a share (regular-hours market orders)")
 
 
 class RebalanceAction(BaseModel):
@@ -191,7 +192,7 @@ class RebalanceAction(BaseModel):
     target_weight_pct: float
     drift_pct: float
     target_value_base: float
-    delta_shares: int
+    delta_shares: int | float
     action: Literal["BUY", "SELL", "HOLD"]
     trade_amount_native: float
     trade_amount_base: float
@@ -207,6 +208,7 @@ class RebalanceResponse(BaseModel):
     total_portfolio_budget: float
     estimated_cash_remaining: float
     buy_only: bool
+    fractional_us: bool = False
     actions: list[RebalanceAction]
     unmapped_holdings: list[RebalanceAction] = []
 
@@ -244,7 +246,6 @@ class AIParseRequest(BaseModel):
 
 class BridgeRegisterRequest(BaseModel):
     platform: str = "Local PC"
-    hostname: str = ""
     ai_providers: dict[str, dict] = Field(default_factory=dict)
     toss: dict = Field(default_factory=dict)
     preferred_code: str = ""
@@ -274,7 +275,6 @@ class BridgeStatusResponse(BaseModel):
     paired: bool = Field(False, description="This browser was approved on the PC; otherwise PC details are left out")
     code: str
     platform: str = ""
-    hostname: str = ""
     ai_providers: dict[str, dict] = Field(default_factory=dict)
     toss: dict = Field(default_factory=dict)
     last_seen_sec: float | None = None
@@ -302,9 +302,18 @@ class TossOrderLineRequest(BaseModel):
     currency: CurrencyCode = "KRW"
     side: Literal["BUY", "SELL"]
     order_type: Literal["LIMIT", "MARKET"] = "LIMIT"
-    quantity: int = Field(..., ge=1)
+    # Fractional sizes have their own fields and leave quantity at 0, which bridges that do not know them refuse
+    quantity: int = Field(0, ge=0)
+    order_amount: float = Field(0.0, ge=0.0, description="US market buy for this many dollars")
+    fractional_quantity: float = Field(0.0, ge=0.0, description="US market sell of a fractional number of shares")
     price: float = Field(0.0, ge=0.0)
     is_etf: bool = True
+
+    @model_validator(mode="after")
+    def _one_size(self) -> TossOrderLineRequest:
+        if sum(size > 0 for size in (self.quantity, self.order_amount, self.fractional_quantity)) != 1:
+            raise ValueError("주문 수량, 주문 금액, 소수점 수량 중 하나만 0보다 커야 합니다.")
+        return self
 
 
 class TossExecuteOrdersRequest(BaseModel):

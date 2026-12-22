@@ -225,6 +225,7 @@ export default function App() {
   const [holdings, setHoldings] = useState<HoldingItem[]>([]);
   const [additionalCash, setAdditionalCash] = useState(1_000_000);
   const [buyOnly, setBuyOnly] = useState(false);
+  const [fractionalUs, setFractionalUs] = useState(false);
   const [rebalanceRes, setRebalanceRes] = useState<RebalanceResponse | null>(null);
   const [rebLoading, setRebLoading] = useState(false);
 
@@ -929,6 +930,7 @@ export default function App() {
         additional_cash: additionalCash,
         base_currency: baseCurrency,
         buy_only: buyOnly,
+        fractional_us: fractionalUs,
       });
       setRebalanceRes(reb);
       setStatusMsg({ type: 'info', text: '보유 자산 저장 및 리밸런싱 주문 수량 계산이 완료되었습니다.' });
@@ -965,6 +967,7 @@ export default function App() {
         additional_cash: nextCash,
         base_currency: baseCurrency,
         buy_only: buyOnly,
+        fractional_us: fractionalUs,
       });
       setRebalanceRes(reb);
       setStatusMsg({
@@ -972,7 +975,7 @@ export default function App() {
         text: `토스증권 계좌에서 ${saved.length}개 보유 종목을 동기화하고 리밸런싱 주문표를 계산했습니다.`,
       });
     },
-    [additionalCash, allocations, baseCurrency, buyOnly],
+    [additionalCash, allocations, baseCurrency, buyOnly, fractionalUs],
   );
 
   const handleCsvUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -988,6 +991,7 @@ export default function App() {
         additional_cash: additionalCash,
         base_currency: baseCurrency,
         buy_only: buyOnly,
+        fractional_us: fractionalUs,
       });
       setRebalanceRes(reb);
       setStatusMsg({ type: 'info', text: `CSV에서 ${uploaded.length}개 보유 종목을 불러와 리밸런싱을 계산했습니다.` });
@@ -1200,7 +1204,7 @@ export default function App() {
                 ) : (
                   <>
                     <span className={`badge ${health.ai_providers.gemini?.available ? 'badge-ok' : ''}`}>
-                      {health.ai_providers.gemini?.api_key && !health.ai_providers.gemini?.command.startsWith('/')
+                      {health.ai_providers.gemini?.api_key && !health.ai_providers.gemini?.cli
                         ? '서버 Gemini API 연결됨'
                         : `Gemini CLI ${health.ai_providers.gemini?.available ? '연결됨' : '미감지'}`}
                     </span>
@@ -2571,6 +2575,25 @@ export default function App() {
                 </label>
               </div>
 
+              <div style={{ display: 'flex', alignItems: 'flex-start', gap: '0.5rem', marginBlockEnd: '1rem' }}>
+                <input
+                  id={`${baseId}-fractional-us`}
+                  name="fractional_us"
+                  type="checkbox"
+                  checked={fractionalUs}
+                  aria-describedby={`${baseId}-fractional-us-help`}
+                  onChange={(e) => setFractionalUs(e.target.checked)}
+                />
+                <div>
+                  <label htmlFor={`${baseId}-fractional-us`} style={{ fontSize: '0.88rem', fontWeight: 600 }}>
+                    미국 주식 소수점 단위로 계산
+                  </label>
+                  <div id={`${baseId}-fractional-us-help`} style={{ fontSize: '0.78rem', color: 'var(--text-muted)' }}>
+                    토스 주문은 시장가로, 미국 정규장 시작부터 종료 1시간 전까지만 접수됩니다. 수수료와 가격 변동에 대비해 매수액의 0.5%는 남깁니다.
+                  </div>
+                </div>
+              </div>
+
               <button
                 type="button"
                 className="btn btn-primary"
@@ -2609,7 +2632,7 @@ export default function App() {
 
               {!rebalanceRes ? (
                 <p style={{ color: 'var(--text-muted)', fontSize: '0.92rem' }}>
-                  좌측에서 보유 수량 또는 추가 납입금을 입력하고 <strong>&lsquo;보유 자산 저장 &amp; 리밸런싱 주문표 계산&rsquo;</strong>을 누르면 실시간 환율과 종가를 반영한 정수 주수 기준 매수·매도 수량이 표시됩니다.
+                  좌측에서 보유 수량 또는 추가 납입금을 입력하고 <strong>&lsquo;보유 자산 저장 &amp; 리밸런싱 주문표 계산&rsquo;</strong>을 누르면 실시간 환율과 종가를 반영한 매수·매도 수량이 표시됩니다.
                 </p>
               ) : (
                 <>

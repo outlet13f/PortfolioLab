@@ -34,7 +34,6 @@ class BridgeSession:
     code: str
     secret: str
     platform: str
-    hostname: str
     ai_providers: dict[str, dict]
     toss: dict = field(default_factory=dict)
     created_at: float = field(default_factory=time.monotonic)
@@ -107,7 +106,6 @@ class CLIBridgeHub:
     def register(
         self,
         platform: str = "Local PC",
-        hostname: str = "",
         ai_providers: dict[str, dict] | None = None,
         toss: dict | None = None,
         preferred_code: str = "",
@@ -124,8 +122,8 @@ class CLIBridgeHub:
             code=code,
             secret=secret,
             platform=platform or "Local PC",
-            hostname=hostname or "",
-            ai_providers=ai_providers or {},
+            # Older bridges also send the paths of their CLIs
+            ai_providers={k: {"available": bool(v.get("available"))} for k, v in (ai_providers or {}).items()},
             toss=toss or {},
         )
         return {"pairing_code": code, "bridge_secret": secret}
@@ -172,7 +170,6 @@ class CLIBridgeHub:
             "paired": True,
             "code": sess.code,
             "platform": sess.platform,
-            "hostname": sess.hostname,
             "ai_providers": sess.ai_providers,
             "toss": sess.toss,
             "last_seen_sec": round(max(0.0, now - sess.last_seen), 1),
