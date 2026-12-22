@@ -5,7 +5,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PIP_NO_CACHE_DIR=1 \
     PIP_DISABLE_PIP_VERSION_CHECK=1
 
-# Hugging Face Spaces runs containers as UID 1000
+# Run container as non-root user
 RUN useradd -m -u 1000 user
 WORKDIR /home/user/app
 
@@ -17,10 +17,9 @@ RUN pip install . \
 
 USER user
 ENV HOME=/home/user \
-    PORT=7860 \
+    PORT=8765 \
     PORTFOLIOLAB_DB_PATH=/home/user/app/data/portfoliolab.db
 
-EXPOSE 7860
+EXPOSE 8765
 
-# If HF persistent storage is enabled (/data), keep saved portfolios & price cache there
-CMD ["sh", "-c", "if [ -w /data ]; then export PORTFOLIOLAB_DB_PATH=/data/portfoliolab.db; fi; exec uvicorn portfoliolab.api:app --host 0.0.0.0 --port ${PORT:-7860}"]
+CMD ["sh", "-c", "exec uvicorn portfoliolab.api:app --host 0.0.0.0 --port ${PORT:-8765}"]

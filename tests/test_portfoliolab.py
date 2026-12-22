@@ -692,10 +692,10 @@ def test_visitor_pc_cli_bridge_script_prompt_parse_and_relay(tmp_path: Path, mon
     # 1. Zero-install /bridge.py endpoint embeds forwarded server URL safely and compiles cleanly
     bridge_res = client.get(
         "/bridge.py",
-        headers={"X-Forwarded-Proto": "https", "X-Forwarded-Host": "my-space.hf.space"},
+        headers={"X-Forwarded-Proto": "https", "X-Forwarded-Host": "portfoliolab-4scq.onrender.com"},
     )
     assert bridge_res.status_code == 200
-    assert 'DEFAULT_SERVER_URL = "https://my-space.hf.space"' in bridge_res.text
+    assert 'DEFAULT_SERVER_URL = "https://portfoliolab-4scq.onrender.com"' in bridge_res.text
     compile(bridge_res.text, "portfoliolab_bridge.py", "exec")
 
     # Malicious Host header must never inject Python code
@@ -1008,3 +1008,476 @@ def test_multi_model_future_simulations_and_fire_retirement(tmp_path: Path) -> N
     html_text = client.post("/api/export/html", json={"portfolio": pf, "simulation": body}).text
     assert "시뮬레이션 모델별 예측 비교" in md_text and "은퇴 인출(FIRE)" in md_text
     assert "시뮬레이션 모델별 결과 비교" in html_text and "은퇴 인출(FIRE)" in html_text
+
+
+def test_saved_portfolios_export_and_import_modes(tmp_path: Path) -> None:
+    import json
+
+    app = create_app(db_path=tmp_path / "test.db")
+    client = TestClient(app)
+
+    client.post(
+        "/api/portfolios",
+        json={
+            "name": "연금 코어",
+            "description": "초기 버전",
+            "base_currency": "KRW",
+            "benchmark": "360750",
+            "rebalance_freq": "QUARTERLY",
+            "allocations": [{"ticker": "360750", "weight": 60}, {"ticker": "305080", "weight": 40}],
+        },
+    )
+
+    # 1. Export bundle
+    exp = client.get("/api/portfolios/export")
+    assert exp.status_code == 200
+    bundle = exp.json()
+    assert bundle["format"] == "portfoliolab-saved-portfolios"
+    assert bundle["count"] == 1
+    assert bundle["portfolios"][0]["id"] is None
+    assert bundle["portfolios"][0]["name"] == "연금 코어"
+
+    # 2. Merge import: updates matching '연금 코어' and adds new '미국 배당', normalizing weights & enriching tickers
+    merge_payload = {
+        "portfolios": [
+            {
+                "name": "연금 코어",
+                "description": "업데이트된 70/30",
+                "base_currency": "KRW",
+                "allocations": [{"ticker": "360750", "weight": 70}, {"ticker": "305080", "weight": 30}],
+            },
+            {
+                "name": "미국 배당",
+                "base_currency": "USD",
+                "allocations": [{"ticker": "SCHD", "weight": 30}, {"ticker": "IEF", "weight": 30}],
+            },
+        ]
+    }
+    imp_merge = client.post(
+        "/api/portfolios/import",
+        json={"raw_json": "\ufeff" + json.dumps(merge_payload, ensure_ascii=False), "mode": "merge"},
+    )
+    assert imp_merge.status_code == 200
+    m_body = imp_merge.json()
+    assert (m_body["added_count"], m_body["updated_count"], m_body["total_count"]) == (1, 1, 2)
+    by_name = {p["name"]: p for p in m_body["portfolios"]}
+    assert by_name["연금 코어"]["description"] == "업데이트된 70/30"
+    # 30 + 30 was auto-normalized to 50% + 50%
+    assert [a["weight"] for a in by_name["미국 배당"]["allocations"]] == [50.0, 50.0]
+
+    # 3. Append mode with single object inside markdown fence
+    single_fenced = '```json\n{"name": "연금 코어", "allocations": [{"ticker": "QQQ", "weight": 100}]}\n```'
+    imp_append = client.post("/api/portfolios/import", json={"raw_json": single_fenced, "mode": "append"})
+    assert imp_append.status_code == 200
+    assert (imp_append.json()["added_count"], imp_append.json()["total_count"]) == (1, 3)
+
+    # 4. Invalid JSON must fail with 400 and preserve existing saved portfolios
+    bad_imp = client.post("/api/portfolios/import", json={"raw_json": '{"name": "빈 종목", "allocations": []}', "mode": "replace"})
+    assert bad_imp.status_code == 400
+    assert len(client.get("/api/portfolios").json()) == 3
+
+    # 5. Replace mode wipes previous 3 and replaces cleanly
+    replace_raw = json.dumps([{"name": "올웨더 단독", "allocations": [{"ticker": "SPY", "weight": 50}, {"ticker": "TLT", "weight": 50}]}])
+    imp_rep = client.post("/api/portfolios/import", json={"raw_json": replace_raw, "mode": "replace"})
+    assert imp_rep.status_code == 200
+    assert imp_rep.json()["total_count"] == 1
+    assert imp_rep.json()["portfolios"][0]["name"] == "올웨더 단독"
+
+
+def test_force_refresh_bypasses_12h_cache_for_simulation_and_market_api(tmp_path: Path, monkeypatch) -> None:
+    app = create_app(db_path=tmp_path / "test.db")
+    client = TestClient(app)
+    _seed_synthetic_market(client)
+
+    fetched_symbols: list[str] = []
+
+    def _fake_remote_fetch(norm_ticker: str) -> dict[str, float]:
+        fetched_symbols.append(norm_ticker)
+        if norm_ticker == FX_TICKER:
+            return {"2024-01-26": 1425.0}
+        return {"2024-01-26": 20000.0 if norm_ticker.isdigit() else 500.0}
+
+    monkeypatch.setattr(app.state.market, "_fetch_remote_series", _fake_remote_fetch)
+
+    # 1. Default run uses fresh (<12h) SQLite cache without remote fetch
+    cached_sim = client.post(
+        "/api/simulate",
+        json={
+            "allocations": [{"ticker": "360750", "weight": 60}, {"ticker": "305080", "weight": 40}],
+            "horizon_years": 5,
+            "lookback_years": 3,
+            "num_paths": 150,
+            "force_refresh": False,
+        },
+    )
+    assert cached_sim.status_code == 200
+    assert fetched_symbols == []
+
+    # 2. force_refresh=True bypasses 12h cache, refreshes tickers + proxies + FX once each, and updates basis.data_end
+    fresh_sim = client.post(
+        "/api/simulate",
+        json={
+            "allocations": [{"ticker": "360750", "weight": 60}, {"ticker": "305080", "weight": 40}],
+            "horizon_years": 5,
+            "lookback_years": 3,
+            "num_paths": 150,
+            "force_refresh": True,
+        },
+    )
+    assert fresh_sim.status_code == 200
+    fresh_body = fresh_sim.json()
+    assert set(fetched_symbols) == {"360750", "305080", "SPY", "IEF", FX_TICKER}
+    # Each unique symbol was fetched only once (no duplicate remote calls)
+    assert len(fetched_symbols) == 5
+    assert fresh_body["fx_rate_used"] == 1425.0
+    assert fresh_body["basis"]["data_end"] == "2024-01-26"
+
+    # 3. Explicit POST /api/market/refresh endpoint also refreshes requested tickers + FX
+    fetched_symbols.clear()
+    ref_api = client.post("/api/market/refresh", json={"tickers": ["QQQ"], "include_proxies": False})
+    assert ref_api.status_code == 200
+    ref_body = ref_api.json()
+    assert set(fetched_symbols) == {"QQQ", FX_TICKER}
+    assert ref_body["fx_usdkrw"] == 1425.0
+    assert ref_body["latest_dates"]["QQQ"] == "2024-01-26"
+
+
+def test_toss_securities_local_bridge_dry_run_safety_and_relay(tmp_path: Path, monkeypatch) -> None:
+    import json
+    import threading
+    import urllib.parse
+    import urllib.request
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    from portfoliolab import client_bridge
+
+    # 1. Tick rounding & config template placeholder guard
+    assert client_bridge.round_krx_tick_price(18523, is_etf=True) == 18520
+    assert client_bridge.round_krx_tick_price(65030, is_etf=False) == 65000
+    assert client_bridge.format_toss_limit_price(480.567, "US") == "480.57"
+
+    cfg_path = tmp_path / "toss.json"
+    monkeypatch.setenv("PORTFOLIOLAB_TOSS_CONFIG", str(cfg_path))
+    monkeypatch.delenv("TOSS_CLIENT_ID", raising=False)
+    monkeypatch.delenv("TOSS_CLIENT_SECRET", raising=False)
+
+    client_bridge.init_toss_config_template(cfg_path)
+    assert cfg_path.exists()
+    assert client_bridge.get_toss_status()["configured"] is False
+
+    # 2. Spin up a fake Toss Open API server to test OAuth2, sync, dry-run, live guard, SELL-first & halt-on-error
+    submitted_live_orders: list[dict] = []
+    canceled_order_ids: list[str] = []
+    fail_sell_flag = {"enabled": False}
+
+    class FakeTossApiHandler(BaseHTTPRequestHandler):
+        def log_message(self, fmt: str, *args: object) -> None:
+            return
+
+        def _json(self, code: int, body: dict) -> None:
+            raw = json.dumps(body, ensure_ascii=False).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def do_GET(self) -> None:
+            if self.headers.get("Authorization") != "Bearer fake-toss-token":
+                self._json(401, {"message": "unauthorized"})
+                return
+            parsed = urllib.parse.urlsplit(self.path)
+            if parsed.path == "/api/v1/accounts":
+                self._json(
+                    200,
+                    {
+                        "result": {
+                            "accounts": [
+                                {
+                                    "accountSeq": 7,
+                                    "accountNo": "1234567890",
+                                    "accountType": "ISA_BROKERAGE",
+                                    "accountName": "중개형 ISA",
+                                }
+                            ]
+                        }
+                    },
+                )
+                return
+            if parsed.path == "/api/v1/holdings":
+                assert self.headers.get("X-Tossinvest-Account") == "7"
+                self._json(
+                    200,
+                    {
+                        "result": {
+                            "items": [
+                                {
+                                    "symbol": "A360750",
+                                    "name": "TIGER 미국S&P500",
+                                    "market": "KRX",
+                                    "currency": "KRW",
+                                    "quantity": "120",
+                                    "averagePurchasePrice": "17500",
+                                    "lastPrice": "18520",
+                                },
+                                {
+                                    "symbol": "SCHD",
+                                    "name": "Schwab US Dividend Equity ETF",
+                                    "market": "US",
+                                    "currency": "USD",
+                                    "quantity": "15",
+                                    "averagePurchasePrice": "78.50",
+                                    "lastPrice": "82.10",
+                                },
+                            ]
+                        }
+                    },
+                )
+                return
+            if parsed.path == "/api/v1/buying-power":
+                qs = urllib.parse.parse_qs(parsed.query)
+                cur = qs.get("currency", ["KRW"])[0]
+                amt = 2_500_000 if cur == "KRW" else 420.50
+                self._json(200, {"result": {"cashBuyingPower": amt}})
+                return
+            if parsed.path == "/api/v1/orders":
+                self._json(
+                    200,
+                    {
+                        "result": {
+                            "items": [
+                                {
+                                    "orderId": "ORD-9001",
+                                    "clientOrderId": "plab-test-1",
+                                    "symbol": "360750",
+                                    "name": "TIGER 미국S&P500",
+                                    "side": "BUY",
+                                    "orderType": "LIMIT",
+                                    "status": "OPEN",
+                                    "quantity": 10,
+                                    "filledQuantity": 0,
+                                    "price": 18520,
+                                }
+                            ]
+                        }
+                    },
+                )
+                return
+            self._json(404, {"message": "not found"})
+
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            raw_body = self.rfile.read(length).decode("utf-8") if length > 0 else ""
+            if self.path == "/oauth2/token":
+                form = urllib.parse.parse_qs(raw_body)
+                if form.get("client_id") == ["toss-demo-id"] and form.get("client_secret") == ["toss-demo-secret"]:
+                    self._json(200, {"access_token": "fake-toss-token", "expires_in": 3600})
+                else:
+                    self._json(401, {"message": "bad credentials"})
+                return
+            if self.headers.get("Authorization") != "Bearer fake-toss-token":
+                self._json(401, {"message": "unauthorized"})
+                return
+            if self.path == "/api/v1/orders":
+                payload = json.loads(raw_body)
+                if fail_sell_flag["enabled"] and payload.get("side") == "SELL":
+                    self._json(400, {"message": "매도 가능 수량이 부족합니다."})
+                    return
+                submitted_live_orders.append(payload)
+                self._json(200, {"result": {"orderId": f"LIVE-{len(submitted_live_orders)}"}})
+                return
+            if self.path.endswith("/cancel"):
+                parts = self.path.split("/")
+                canceled_order_ids.append(parts[-2])
+                self._json(200, {"result": {"canceled": True}})
+                return
+            self._json(404, {"message": "not found"})
+
+    fake_toss_srv = ThreadingHTTPServer(("127.0.0.1", 0), FakeTossApiHandler)
+    toss_port = fake_toss_srv.server_address[1]
+    threading.Thread(target=fake_toss_srv.serve_forever, daemon=True).start()
+
+    # Fast sleep during batch execution in tests
+    monkeypatch.setattr(client_bridge.time, "sleep", lambda _s: None)
+
+    try:
+        cfg_path.write_text(
+            json.dumps(
+                {
+                    "client_id": "toss-demo-id",
+                    "client_secret": "toss-demo-secret",
+                    "account_seq": 7,
+                    "base_url": f"http://127.0.0.1:{toss_port}",
+                }
+            ),
+            encoding="utf-8",
+        )
+        # Reset cached token fingerprint across tests
+        client_bridge.TOSS_CLIENT = client_bridge.TossBrokerClient()
+
+        app = create_app(db_path=tmp_path / "test.db")
+        client = TestClient(app)
+
+        # Status & Sync
+        st = client.get("/api/toss/status").json()
+        assert st["configured"] is True and "toss****id" in st["client_id_hint"]
+
+        sync_res = client.post("/api/toss/sync", json={})
+        assert sync_res.status_code == 200
+        sync_body = sync_res.json()
+        assert sync_body["selected_account_seq"] == 7
+        assert sync_body["cash_krw"] == 2_500_000 and sync_body["cash_usd"] == 420.5
+        assert [h["ticker"] for h in sync_body["holdings"]] == ["360750", "SCHD"]
+        assert sync_body["holdings"][0]["account_type"] == "ISA"
+
+        sample_orders = [
+            # Intentionally pass BUY first and SELL second to verify SELL-first sorting!
+            {
+                "symbol": "305080",
+                "name": "TIGER 미국채10년선물",
+                "market": "KR",
+                "currency": "KRW",
+                "side": "BUY",
+                "order_type": "LIMIT",
+                "quantity": 10,
+                "price": 11523,
+                "is_etf": True,
+            },
+            {
+                "symbol": "360750",
+                "name": "TIGER 미국S&P500",
+                "market": "KR",
+                "currency": "KRW",
+                "side": "SELL",
+                "order_type": "LIMIT",
+                "quantity": 5,
+                "price": 18524,
+                "is_etf": True,
+            },
+        ]
+
+        # Dry-Run: sorts SELL first, rounds KRX ETF prices to 5 KRW tick, sends ZERO live orders
+        dry_res = client.post(
+            "/api/toss/orders/execute",
+            json={"dry_run": True, "confirm_live": False, "orders": sample_orders},
+        )
+        assert dry_res.status_code == 200
+        dry_body = dry_res.json()
+        assert dry_body["dry_run"] is True
+        assert submitted_live_orders == []
+        assert [r["side"] for r in dry_body["results"]] == ["SELL", "BUY"]
+        assert [r["price"] for r in dry_body["results"]] == ["18520", "11520"]
+        assert "예수금 확인 통과" in dry_body["cash_check_note"]
+
+        # Safety guard 1: Live order without confirm_live=True MUST fail with 400
+        no_confirm = client.post(
+            "/api/toss/orders/execute",
+            json={"dry_run": False, "confirm_live": False, "orders": sample_orders},
+        )
+        assert no_confirm.status_code == 400
+        assert submitted_live_orders == []
+
+        # Safety guard 2: Exceeding max_total_krw MUST fail with 400
+        over_cap = client.post(
+            "/api/toss/orders/execute",
+            json={
+                "dry_run": True,
+                "max_total_krw": 100_000,
+                "orders": sample_orders,
+            },
+        )
+        assert over_cap.status_code == 400
+
+        # Safety guard 3: When SELL fails and halt_buy_on_sell_error=True, BUY order is automatically SKIPPED
+        fail_sell_flag["enabled"] = True
+        halted_live = client.post(
+            "/api/toss/orders/execute",
+            json={
+                "dry_run": False,
+                "confirm_live": True,
+                "halt_buy_on_sell_error": True,
+                "orders": sample_orders,
+            },
+        )
+        assert halted_live.status_code == 200
+        halted_body = halted_live.json()
+        assert halted_body["failed_count"] == 1 and halted_body["skipped_count"] == 1
+        assert [r["status"] for r in halted_body["results"]] == ["FAILED", "SKIPPED"]
+        assert submitted_live_orders == []
+
+        # Normal Live Execution: SELL then BUY both submitted
+        fail_sell_flag["enabled"] = False
+        ok_live = client.post(
+            "/api/toss/orders/execute",
+            json={"dry_run": False, "confirm_live": True, "orders": sample_orders},
+        )
+        assert ok_live.status_code == 200
+        ok_body = ok_live.json()
+        assert ok_body["ok"] is True and ok_body["submitted_count"] == 2
+        assert [o["side"] for o in submitted_live_orders] == ["SELL", "BUY"]
+        assert [o["price"] for o in submitted_live_orders] == ["18520", "11520"]
+
+        # Open order listing & cancellation
+        open_res = client.post("/api/toss/orders/list", json={"status_filter": "OPEN"})
+        assert open_res.status_code == 200 and open_res.json()["orders"][0]["order_id"] == "ORD-9001"
+
+        cancel_res = client.post("/api/toss/orders/cancel", json={"order_id": "ORD-9001"})
+        assert cancel_res.status_code == 200 and canceled_order_ids == ["ORD-9001"]
+
+        # 3. Remote server pairing relay for Toss actions (`bridge_code` -> `bridge_hub` -> local PC worker)
+        reg = client.post(
+            "/api/cli-bridge/register",
+            json={"platform": "macOS", "hostname": "pc", "toss": client_bridge.get_toss_status()},
+        ).json()
+        b_code, b_sec = reg["pairing_code"], reg["bridge_secret"]
+
+        def _toss_relay_worker() -> None:
+            poll_r = client.get(
+                f"/api/cli-bridge/poll?code={b_code}&timeout=5.0",
+                headers={"X-Bridge-Secret": b_sec},
+            )
+            job = poll_r.json()["job"]
+            assert job["action"] == "toss_sync"
+            t_data = client_bridge.handle_toss_action(job["action"], job["payload"])
+            client.post(
+                "/api/cli-bridge/result",
+                headers={"X-Bridge-Secret": b_sec},
+                json={
+                    "code": b_code,
+                    "job_id": job["job_id"],
+                    "ok": bool(t_data.get("ok")),
+                    "provider_used": "내 PC 토스증권 Open API",
+                    "data": t_data,
+                },
+            )
+
+        t_worker = threading.Thread(target=_toss_relay_worker, daemon=True)
+        t_worker.start()
+        relayed_sync = client.post("/api/toss/sync", json={"bridge_code": b_code})
+        t_worker.join(timeout=5.0)
+        assert relayed_sync.status_code == 200
+        assert relayed_sync.json()["selected_account_seq"] == 7
+
+        # 4. Localhost 127.0.0.1 HTTP bridge `/toss/sync` direct browser route
+        b_state = client_bridge.BridgeState(
+            server_url="https://demo.onrender.com",
+            allowed_origins={"https://demo.onrender.com"},
+            allow_any_origin=False,
+        )
+        local_httpd = ThreadingHTTPServer(("127.0.0.1", 0), client_bridge.make_http_handler(b_state))
+        l_port = local_httpd.server_address[1]
+        threading.Thread(target=local_httpd.serve_forever, daemon=True).start()
+        try:
+            direct_req = urllib.request.Request(
+                f"http://127.0.0.1:{l_port}/toss/sync",
+                data=b"{}",
+                method="POST",
+                headers={"Origin": "https://demo.onrender.com", "Content-Type": "application/json"},
+            )
+            with urllib.request.urlopen(direct_req, timeout=5.0) as resp:
+                direct_body = json.loads(resp.read().decode("utf-8"))
+                assert direct_body["ok"] is True and len(direct_body["holdings"]) == 2
+        finally:
+            local_httpd.shutdown()
+    finally:
+        fake_toss_srv.shutdown()

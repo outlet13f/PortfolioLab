@@ -166,14 +166,54 @@ class MarketDataService:
             idx = pd.date_range(start=start_date or "2010-01-01", end=end_date or datetime.now().strftime("%Y-%m-%d"), freq="B")
             return pd.Series(1380.0, index=idx, name=FX_TICKER)
 
-    def get_latest_usdkrw(self) -> float:
+    def get_latest_usdkrw(self, force_refresh: bool = False) -> float:
         try:
-            s = self.get_price_series(FX_TICKER)
+            s = self.get_price_series(FX_TICKER, force_refresh=force_refresh)
             if not s.empty:
                 return float(s.iloc[-1])
         except Exception:
             pass
         return 1380.0
+
+    def refresh_tickers(self, tickers: list[str], include_proxies: bool = True) -> dict:
+        from portfoliolab.proxies import PROXIES
+
+        targets: list[str] = []
+        seen: set[str] = set()
+        for raw in tickers:
+            if not raw or not raw.strip():
+                continue
+            norm = FX_TICKER if raw.strip().upper() == FX_TICKER else normalize_ticker(raw)
+            if norm not in seen:
+                seen.add(norm)
+                targets.append(norm)
+            if include_proxies and norm in PROXIES:
+                p_tk = normalize_ticker(PROXIES[norm].proxy)
+                if p_tk not in seen:
+                    seen.add(p_tk)
+                    targets.append(p_tk)
+
+        if FX_TICKER not in seen:
+            targets.append(FX_TICKER)
+
+        refreshed: list[str] = []
+        latest_dates: dict[str, str] = {}
+        for tk in targets:
+            try:
+                series = self.get_price_series(tk, force_refresh=True)
+                if not series.empty:
+                    refreshed.append(tk)
+                    latest_dates[tk] = series.index[-1].strftime("%Y-%m-%d")
+            except Exception as exc:
+                logger.warning("Forced refresh skipped for %s: %s", tk, exc)
+
+        fx_val = round(self.get_latest_usdkrw(force_refresh=False), 2)
+        return {
+            "refreshed_tickers": refreshed,
+            "latest_dates": latest_dates,
+            "fx_usdkrw": fx_val,
+            "refreshed_at": datetime.now(UTC).isoformat(timespec="seconds"),
+        }
 
     def _fetch_remote_series(self, norm_ticker: str) -> dict[str, float]:
         if re.fullmatch(r"\d{6}", norm_ticker):

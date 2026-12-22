@@ -62,6 +62,42 @@ class PortfolioRecord(BaseModel):
     updated_at: str | None = None
 
 
+PortfolioImportMode = Literal["merge", "append", "replace"]
+
+
+class PortfolioBackupBundle(BaseModel):
+    format: str = "portfoliolab-saved-portfolios"
+    version: int = 1
+    exported_at: str
+    count: int
+    portfolios: list[PortfolioRecord]
+
+
+class PortfolioImportRequest(BaseModel):
+    raw_json: str = ""
+    portfolios: list[PortfolioRecord] = Field(default_factory=list)
+    mode: PortfolioImportMode = "merge"
+
+
+class PortfolioImportResponse(BaseModel):
+    added_count: int
+    updated_count: int
+    total_count: int
+    portfolios: list[PortfolioRecord]
+
+
+class MarketRefreshRequest(BaseModel):
+    tickers: list[str] = Field(default_factory=list)
+    include_proxies: bool = True
+
+
+class MarketRefreshResponse(BaseModel):
+    refreshed_tickers: list[str]
+    latest_dates: dict[str, str]
+    fx_usdkrw: float
+    refreshed_at: str
+
+
 class HoldingItem(BaseModel):
     id: int | None = None
     ticker: str
@@ -85,6 +121,7 @@ class BacktestRequest(BaseModel):
     rebalance_freq: RebalanceFreq = "QUARTERLY"
     benchmark: str = "SPY"
     fee_bps: float = Field(10.0, ge=0.0, le=200.0, description="Transaction cost in basis points")
+    force_refresh: bool = Field(False, description="Bypass 12-hour cache and fetch latest market prices & FX")
 
 
 class BacktestMetrics(BaseModel):
@@ -204,6 +241,7 @@ class BridgeRegisterRequest(BaseModel):
     platform: str = "Local PC"
     hostname: str = ""
     ai_providers: dict[str, dict] = Field(default_factory=dict)
+    toss: dict = Field(default_factory=dict)
     preferred_code: str = ""
 
 
@@ -219,6 +257,7 @@ class BridgeStatusResponse(BaseModel):
     platform: str = ""
     hostname: str = ""
     ai_providers: dict[str, dict] = Field(default_factory=dict)
+    toss: dict = Field(default_factory=dict)
     last_seen_sec: float | None = None
 
 
@@ -229,6 +268,47 @@ class BridgeResultRequest(BaseModel):
     provider_used: str = ""
     raw_output: str = ""
     error: str = ""
+    data: dict = Field(default_factory=dict)
+
+
+class TossSyncRequest(BaseModel):
+    account_seq: int | None = None
+    bridge_code: str = ""
+
+
+class TossOrderLineRequest(BaseModel):
+    symbol: str
+    name: str = ""
+    market: MarketType = "KR"
+    currency: CurrencyCode = "KRW"
+    side: Literal["BUY", "SELL"]
+    order_type: Literal["LIMIT", "MARKET"] = "LIMIT"
+    quantity: int = Field(..., ge=1)
+    price: float = Field(0.0, ge=0.0)
+    is_etf: bool = True
+
+
+class TossExecuteOrdersRequest(BaseModel):
+    account_seq: int | None = None
+    dry_run: bool = True
+    confirm_live: bool = False
+    halt_buy_on_sell_error: bool = True
+    max_total_krw: float = Field(200_000_000.0, ge=100_000.0)
+    fx_usdkrw: float = Field(1380.0, gt=0.0)
+    orders: list[TossOrderLineRequest]
+    bridge_code: str = ""
+
+
+class TossOrdersQueryRequest(BaseModel):
+    account_seq: int | None = None
+    status_filter: Literal["OPEN", "CLOSED"] = "OPEN"
+    bridge_code: str = ""
+
+
+class TossCancelOrderRequest(BaseModel):
+    order_id: str
+    account_seq: int | None = None
+    bridge_code: str = ""
 
 
 class PortfolioProposal(BaseModel):
@@ -264,6 +344,7 @@ class SimulationRequest(BaseModel):
     retirement_years: int = Field(0, ge=0, le=50, description="Years of post-accumulation retirement withdrawals (0 disables)")
     monthly_withdrawal: float = Field(0.0, ge=0.0, description="Target monthly retirement withdrawal in Year-0 purchasing power")
     withdrawal_inflation_adjusted: bool = True
+    force_refresh: bool = Field(False, description="Bypass 12-hour cache and fetch latest market prices & FX")
 
 
 class SimulationYearPoint(BaseModel):

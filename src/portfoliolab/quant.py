@@ -149,6 +149,8 @@ class QuantEngine:
 
         bench_norm = normalize_ticker(req.benchmark) if req.benchmark else ""
         fetch_tickers = list(dict.fromkeys(tickers + ([bench_norm] if bench_norm else [])))
+        if req.force_refresh:
+            self.market.refresh_tickers(fetch_tickers, include_proxies=False)
 
         try:
             prices_all, latest_fx, warnings = self._build_aligned_prices(
@@ -567,6 +569,8 @@ class QuantEngine:
         total_w = sum(a.weight for a in alloc_list)
         weights = np.array([a.weight / total_w for a in alloc_list], dtype=float)
         tickers = [a.ticker for a in alloc_list]
+        if req.force_refresh:
+            self.market.refresh_tickers(tickers, include_proxies=True)
 
         end_dt = datetime.now().strftime("%Y-%m-%d")
         start_dt = (datetime.now() - timedelta(days=int(req.lookback_years * 365.25 + 10))).strftime("%Y-%m-%d")

@@ -21,6 +21,8 @@ class BridgeJob:
     claude_model: str
     loop: asyncio.AbstractEventLoop
     future: asyncio.Future[dict]
+    action: str = "ai_cli"
+    payload: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -30,6 +32,7 @@ class BridgeSession:
     platform: str
     hostname: str
     ai_providers: dict[str, dict]
+    toss: dict = field(default_factory=dict)
     created_at: float = field(default_factory=time.monotonic)
     last_seen: float = field(default_factory=time.monotonic)
     pending_jobs: deque[BridgeJob] = field(default_factory=deque)
@@ -87,6 +90,7 @@ class CLIBridgeHub:
         platform: str = "Local PC",
         hostname: str = "",
         ai_providers: dict[str, dict] | None = None,
+        toss: dict | None = None,
         preferred_code: str = "",
     ) -> dict[str, str]:
         self._cleanup_expired()
@@ -109,6 +113,7 @@ class CLIBridgeHub:
             platform=platform or "Local PC",
             hostname=hostname or "",
             ai_providers=ai_providers or {},
+            toss=toss or {},
         )
         return {"pairing_code": code, "bridge_secret": secret}
 
@@ -124,6 +129,7 @@ class CLIBridgeHub:
                 "platform": "",
                 "hostname": "",
                 "ai_providers": {},
+                "toss": {},
             }
         now = time.monotonic()
         return {
@@ -133,8 +139,15 @@ class CLIBridgeHub:
             "platform": sess.platform,
             "hostname": sess.hostname,
             "ai_providers": sess.ai_providers,
+            "toss": sess.toss,
             "last_seen_sec": round(max(0.0, now - sess.last_seen), 1),
         }
+
+    def update_toss_status(self, code: str, toss: dict) -> None:
+        norm = self._normalize_code(code)
+        sess = self._sessions.get(norm)
+        if sess is not None and isinstance(toss, dict):
+            sess.toss = {k: v for k, v in toss.items() if k != "ok"}
 
     def _authenticate(self, code: str, secret: str) -> BridgeSession | None:
         norm = self._normalize_code(code)
@@ -176,6 +189,8 @@ class CLIBridgeHub:
         sess.active_jobs[job.job_id] = job
         return {
             "job_id": job.job_id,
+            "action": job.action,
+            "payload": job.payload,
             "provider": job.provider,
             "prompt": job.prompt,
             "gemini_model": job.gemini_model,
@@ -205,11 +220,13 @@ class CLIBridgeHub:
     async def dispatch_job(
         self,
         code: str,
-        provider: str,
-        prompt: str,
+        provider: str = "auto",
+        prompt: str = "",
         gemini_model: str = "gemini-3-flash",
         claude_model: str = "sonnet",
         timeout: float = 80.0,
+        action: str = "ai_cli",
+        payload: dict | None = None,
     ) -> dict:
         self._cleanup_expired()
         norm = self._normalize_code(code)
@@ -230,6 +247,8 @@ class CLIBridgeHub:
             claude_model=claude_model,
             loop=loop,
             future=future,
+            action=action,
+            payload=payload or {},
         )
         sess.pending_jobs.append(job)
         sess.notify_waiters()

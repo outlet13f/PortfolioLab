@@ -14,6 +14,7 @@ from pydantic import BaseModel
 from portfoliolab.ai_advisor import AIAdvisorService, get_cli_availability
 from portfoliolab.bridge_hub import CLIBridgeHub
 from portfoliolab.catalog import get_presets
+from portfoliolab.client_bridge import get_toss_status, handle_toss_action
 from portfoliolab.discovery import PortfolioDiscoveryService
 from portfoliolab.evidence import PresetEvidenceService
 from portfoliolab.exporter import render_portfolio_markdown, render_rebalance_csv
@@ -34,13 +35,22 @@ from portfoliolab.models import (
     DiscoverResponse,
     HoldingItem,
     InstrumentInfo,
+    MarketRefreshRequest,
+    MarketRefreshResponse,
     OptimizeRequest,
+    PortfolioBackupBundle,
+    PortfolioImportRequest,
+    PortfolioImportResponse,
     PortfolioRecord,
     PresetEvidenceResponse,
     RebalanceRequest,
     RebalanceResponse,
     SimulationRequest,
     SimulationResponse,
+    TossCancelOrderRequest,
+    TossExecuteOrdersRequest,
+    TossOrdersQueryRequest,
+    TossSyncRequest,
 )
 from portfoliolab.quant import QuantEngine
 from portfoliolab.rebalance import RebalanceCalculator, parse_holdings_csv
@@ -102,8 +112,14 @@ def create_app(db_path: Path | str | None = None) -> FastAPI:
         return {
             "status": "ok",
             "ai_providers": get_cli_availability(),
+            "toss": get_toss_status(),
             "fx_usdkrw": market.get_latest_usdkrw(),
         }
+
+    @app.post("/api/market/refresh", response_model=MarketRefreshResponse)
+    def refresh_market_prices(req: MarketRefreshRequest) -> MarketRefreshResponse:
+        res = market.refresh_tickers(req.tickers, include_proxies=req.include_proxies)
+        return MarketRefreshResponse(**res)
 
     @app.get("/api/instruments/search", response_model=list[InstrumentInfo])
     def search_instruments(q: str = Query("", description="Ticker or instrument name"), limit: int = 15) -> list[InstrumentInfo]:
@@ -125,6 +141,22 @@ def create_app(db_path: Path | str | None = None) -> FastAPI:
     @app.get("/api/portfolios", response_model=list[PortfolioRecord])
     def list_portfolios() -> list[PortfolioRecord]:
         return storage.list_portfolios()
+
+    @app.get("/api/portfolios/export", response_model=PortfolioBackupBundle)
+    def export_portfolios() -> PortfolioBackupBundle:
+        return storage.export_portfolios_bundle()
+
+    @app.post("/api/portfolios/import", response_model=PortfolioImportResponse)
+    def import_portfolios(req: PortfolioImportRequest) -> PortfolioImportResponse:
+        try:
+            records = (
+                storage.parse_portfolio_import_json(req.raw_json)
+                if req.raw_json.strip()
+                else req.portfolios
+            )
+            return storage.import_portfolios(records, mode=req.mode)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.post("/api/portfolios", response_model=PortfolioRecord)
     def save_portfolio(record: PortfolioRecord) -> PortfolioRecord:
@@ -222,6 +254,7 @@ def create_app(db_path: Path | str | None = None) -> FastAPI:
             platform=req.platform,
             hostname=req.hostname,
             ai_providers=req.ai_providers,
+            toss=req.toss,
             preferred_code=req.preferred_code,
         )
         return BridgeRegisterResponse(**reg)
@@ -257,6 +290,68 @@ def create_app(db_path: Path | str | None = None) -> FastAPI:
         except PermissionError as exc:
             raise HTTPException(status_code=401, detail=str(exc)) from exc
         return {"accepted": accepted}
+
+    async def _route_toss_action(action: str, payload: dict, bridge_code: str) -> dict:
+        code = bridge_code.strip()
+        if code:
+            try:
+                job_res = await bridge_hub.dispatch_job(
+                    code=code,
+                    action=action,
+                    payload=payload,
+                    timeout=60.0,
+                )
+            except (LookupError, ConnectionError, TimeoutError) as exc:
+                raise HTTPException(status_code=502, detail=str(exc)) from exc
+            inner = job_res.get("data") if isinstance(job_res.get("data"), dict) else {}
+            if not ("results" in inner or inner.get("ok") or job_res.get("ok")):
+                raise HTTPException(
+                    status_code=400,
+                    detail=str(inner.get("error") or job_res.get("error") or "내 PC 토스증권 브리지 요청에 실패했습니다."),
+                )
+            return inner or job_res
+
+        res = await asyncio.to_thread(handle_toss_action, action, payload)
+        if not ("results" in res or res.get("ok")):
+            raise HTTPException(status_code=400, detail=str(res.get("error") or "토스증권 요청에 실패했습니다."))
+        return res
+
+    @app.get("/api/toss/status")
+    async def toss_status(bridge_code: str = Query("")) -> dict:
+        if bridge_code.strip():
+            res = await _route_toss_action("toss_status", {}, bridge_code)
+            bridge_hub.update_toss_status(bridge_code, res)
+            return res
+        return {"ok": True, **get_toss_status()}
+
+    @app.post("/api/toss/sync")
+    async def toss_sync(req: TossSyncRequest) -> dict:
+        return await _route_toss_action(
+            "toss_sync",
+            {"account_seq": req.account_seq},
+            req.bridge_code,
+        )
+
+    @app.post("/api/toss/orders/execute")
+    async def toss_execute_orders(req: TossExecuteOrdersRequest) -> dict:
+        payload = req.model_dump(exclude={"bridge_code"})
+        return await _route_toss_action("toss_execute", payload, req.bridge_code)
+
+    @app.post("/api/toss/orders/list")
+    async def toss_list_orders(req: TossOrdersQueryRequest) -> dict:
+        return await _route_toss_action(
+            "toss_list_orders",
+            {"account_seq": req.account_seq, "status_filter": req.status_filter},
+            req.bridge_code,
+        )
+
+    @app.post("/api/toss/orders/cancel")
+    async def toss_cancel_order(req: TossCancelOrderRequest) -> dict:
+        return await _route_toss_action(
+            "toss_cancel_order",
+            {"order_id": req.order_id, "account_seq": req.account_seq},
+            req.bridge_code,
+        )
 
     @app.post("/api/ai/prompt", response_model=AIPromptResponse)
     def ai_build_prompt(req: AIDesignRequest) -> AIPromptResponse:

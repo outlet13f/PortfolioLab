@@ -405,7 +405,7 @@ class AIAdvisorService:
 
     @staticmethod
     def _invoke_gemini_api(prompt: str, model: str = "gemini-3-flash") -> dict | None:
-        """Cloud fallback (e.g. Hugging Face Spaces) using a Google AI Studio API key."""
+        """Cloud fallback (e.g. Render) using a Google AI Studio API key."""
         api_key = _gemini_api_key()
         if not api_key:
             return None

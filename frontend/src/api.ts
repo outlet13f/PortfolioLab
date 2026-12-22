@@ -14,13 +14,66 @@ import type {
   InterviewMessage,
   InvestorProfile,
   LocalhostBridgeHealth,
+  MarketRefreshResponse,
+  PortfolioBackupBundle,
+  PortfolioImportMode,
+  PortfolioImportResponse,
   PortfolioRecord,
   PresetEvidenceResponse,
   RebalanceFreq,
   RebalanceResponse,
   SimulationModelKey,
   SimulationResponse,
+  TossCancelOrderResponse,
+  TossConfigStatus,
+  TossExecuteOrdersResponse,
+  TossOrderLineRequest,
+  TossOrdersListResponse,
+  TossSyncResponse,
 } from './types';
+
+export interface TossRouteOptions {
+  useLocalhostBridge?: boolean;
+  localhostBaseUrl?: string;
+  bridgeCode?: string;
+}
+
+async function requestTossEndpoint<T>(
+  localPath: string,
+  serverPath: string,
+  method: 'GET' | 'POST',
+  payload: Record<string, unknown> | undefined,
+  route?: TossRouteOptions,
+): Promise<T> {
+  if (route?.useLocalhostBridge) {
+    const base = (route.localhostBaseUrl || 'http://127.0.0.1:8766').replace(/\/$/, '');
+    let res: Response;
+    try {
+      res = await fetch(`${base}${localPath}`, {
+        method,
+        headers: method === 'POST' ? { 'Content-Type': 'application/json' } : undefined,
+        body: method === 'POST' ? JSON.stringify(payload || {}) : undefined,
+      });
+    } catch {
+      throw new Error('내 PC 로컬 브리지(127.0.0.1:8766)와 통신할 수 없습니다. 터미널에서 브리지가 실행 중인지 확인해 주세요.');
+    }
+    const body = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+    if (!res.ok || (!('results' in body) && body.ok === false)) {
+      throw new Error(String(body.error || body.detail || `토스증권 로컬 브리지 요청 실패 (${res.status})`));
+    }
+    return body as T;
+  }
+
+  const code = route?.bridgeCode?.trim() || '';
+  if (method === 'GET') {
+    const qs = code ? `?bridge_code=${encodeURIComponent(code)}` : '';
+    return requestJson<T>(`${serverPath}${qs}`);
+  }
+  return requestJson<T>(serverPath, {
+    method: 'POST',
+    body: JSON.stringify({ ...(payload || {}), bridge_code: code }),
+  });
+}
 
 async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
   const res = await fetch(url, {
@@ -42,6 +95,12 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
 
 export const api = {
   getHealth: () => requestJson<HealthStatus>('/api/health'),
+
+  refreshMarketPrices: (tickers: string[], include_proxies = true) =>
+    requestJson<MarketRefreshResponse>('/api/market/refresh', {
+      method: 'POST',
+      body: JSON.stringify({ tickers, include_proxies }),
+    }),
 
   searchInstruments: (q: string) =>
     requestJson<InstrumentInfo[]>(`/api/instruments/search?q=${encodeURIComponent(q)}&limit=12`),
@@ -67,6 +126,18 @@ export const api = {
     }),
 
   listPortfolios: () => requestJson<PortfolioRecord[]>('/api/portfolios'),
+
+  exportPortfolios: () => requestJson<PortfolioBackupBundle>('/api/portfolios/export'),
+
+  importPortfolios: (payload: {
+    raw_json?: string;
+    portfolios?: PortfolioRecord[];
+    mode: PortfolioImportMode;
+  }) =>
+    requestJson<PortfolioImportResponse>('/api/portfolios/import', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
 
   savePortfolio: (record: PortfolioRecord) =>
     requestJson<PortfolioRecord>('/api/portfolios', {
@@ -107,6 +178,7 @@ export const api = {
     base_currency: CurrencyCode;
     rebalance_freq: RebalanceFreq;
     benchmark: string;
+    force_refresh?: boolean;
   }) =>
     requestJson<BacktestResponse>('/api/backtest', {
       method: 'POST',
@@ -151,6 +223,7 @@ export const api = {
     retirement_years?: number;
     monthly_withdrawal?: number;
     withdrawal_inflation_adjusted?: boolean;
+    force_refresh?: boolean;
   }) =>
     requestJson<SimulationResponse>('/api/simulate', {
       method: 'POST',
@@ -296,4 +369,72 @@ export const api = {
     a.click();
     URL.revokeObjectURL(url);
   },
+
+  getTossStatus: (route?: TossRouteOptions) =>
+    requestTossEndpoint<{ ok: boolean } & TossConfigStatus>(
+      '/toss/status',
+      '/api/toss/status',
+      'GET',
+      undefined,
+      route,
+    ),
+
+  syncTossAccount: (accountSeq?: number | null, route?: TossRouteOptions) =>
+    requestTossEndpoint<TossSyncResponse>(
+      '/toss/sync',
+      '/api/toss/sync',
+      'POST',
+      { account_seq: accountSeq ?? null },
+      route,
+    ),
+
+  executeTossOrders: (
+    payload: {
+      account_seq?: number | null;
+      dry_run: boolean;
+      confirm_live: boolean;
+      halt_buy_on_sell_error: boolean;
+      max_total_krw: number;
+      fx_usdkrw: number;
+      orders: TossOrderLineRequest[];
+    },
+    route?: TossRouteOptions,
+  ) =>
+    requestTossEndpoint<TossExecuteOrdersResponse>(
+      '/toss/orders/execute',
+      '/api/toss/orders/execute',
+      'POST',
+      payload,
+      route,
+    ),
+
+  listTossOrders: (
+    payload: {
+      account_seq?: number | null;
+      status_filter: 'OPEN' | 'CLOSED';
+    },
+    route?: TossRouteOptions,
+  ) =>
+    requestTossEndpoint<TossOrdersListResponse>(
+      '/toss/orders/list',
+      '/api/toss/orders/list',
+      'POST',
+      payload,
+      route,
+    ),
+
+  cancelTossOrder: (
+    payload: {
+      order_id: string;
+      account_seq?: number | null;
+    },
+    route?: TossRouteOptions,
+  ) =>
+    requestTossEndpoint<TossCancelOrderResponse>(
+      '/toss/orders/cancel',
+      '/api/toss/orders/cancel',
+      'POST',
+      payload,
+      route,
+    ),
 };

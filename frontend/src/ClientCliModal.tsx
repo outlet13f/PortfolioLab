@@ -74,7 +74,7 @@ async function executeCopyCommand(button: HTMLElement, target: HTMLElement) {
   }
 }
 
-function ensureCopyCommandListener() {
+export function ensureCopyCommandListener() {
   if (copyListenerInstalled || typeof window === 'undefined') return;
   copyListenerInstalled = true;
 
@@ -107,6 +107,7 @@ export function useDialogLightDismiss(dialogRef: React.RefObject<HTMLDialogEleme
     if (!dialog) return;
     if (!('closedBy' in HTMLDialogElement.prototype)) {
       const isOutside = (e: PointerEvent) => {
+        if (e.target !== dialog) return false;
         const r = dialog.getBoundingClientRect();
         return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
       };
@@ -127,7 +128,7 @@ export function useDialogLightDismiss(dialogRef: React.RefObject<HTMLDialogEleme
   }, [dialogRef]);
 }
 
-function CopyButton({ targetId, label }: { targetId: string; label: string }) {
+export function CopyButton({ targetId, label }: { targetId: string; label: string }) {
   return (
     <span className="copy-wrap">
       <button
@@ -292,8 +293,9 @@ export function ClientCliModal({
       </div>
 
       <p style={{ margin: '0 0 0.85rem', fontSize: '0.86rem', color: 'var(--text-muted)' }}>
-        서버에 API 키가 없어도 접속자 본인 PC에 설치된 <strong>Gemini CLI</strong>(<code>gemini</code>) 또는{' '}
-        <strong>Claude CLI</strong>(<code>claude</code>)를 이용해 포트폴리오를 설계하고 서버에서 과거 시세 백테스트를 검증합니다.
+        서버에 API 키가 없어도 접속자 본인 PC의 <strong>Gemini CLI</strong>(<code>gemini</code>) ·{' '}
+        <strong>Claude CLI</strong>(<code>claude</code>)로 포트폴리오를 설계하고, 내 PC 전용{' '}
+        <strong>토스증권 Open API</strong>(<code>~/.portfoliolab/toss.json</code>)로 잔고 동기화 및 리밸런싱 주문을 안전하게 실행합니다.
       </p>
 
       <fieldset className="radio-fieldset">
@@ -337,7 +339,8 @@ export function ClientCliModal({
                   <strong className="text-pos">● 내 PC 로컬 브리지 자동 감지됨 ({localBridge.platform})</strong>
                   <div style={{ fontSize: '0.82rem', color: 'var(--text-muted)', marginBlockStart: '0.2rem' }}>
                     Gemini CLI: <strong>{localBridge.ai_providers.gemini?.available ? '사용 가능' : '미감지'}</strong> ·{' '}
-                    Claude CLI: <strong>{localBridge.ai_providers.claude?.available ? '사용 가능' : '미감지'}</strong>
+                    Claude CLI: <strong>{localBridge.ai_providers.claude?.available ? '사용 가능' : '미감지'}</strong> ·{' '}
+                    토스증권 API: <strong>{localBridge.toss?.configured ? `설정됨 (${localBridge.toss.client_id_hint})` : '미설정'}</strong>
                   </div>
                 </div>
                 <button type="button" className="btn btn-sm" onClick={() => void onProbeLocalhost()} disabled={bridgeChecking}>
@@ -352,7 +355,8 @@ export function ClientCliModal({
                   </strong>
                   <div style={{ fontSize: '0.82rem', color: 'var(--text-muted)', marginBlockStart: '0.2rem' }}>
                     Gemini CLI: <strong>{pairedBridge.ai_providers.gemini?.available ? '사용 가능' : '미감지'}</strong> ·{' '}
-                    Claude CLI: <strong>{pairedBridge.ai_providers.claude?.available ? '사용 가능' : '미감지'}</strong>
+                    Claude CLI: <strong>{pairedBridge.ai_providers.claude?.available ? '사용 가능' : '미감지'}</strong> ·{' '}
+                    토스증권 API: <strong>{pairedBridge.toss?.configured ? `설정됨 (${pairedBridge.toss.client_id_hint})` : '미설정'}</strong>
                   </div>
                 </div>
                 <div className="btn-group">
@@ -427,13 +431,13 @@ export function ClientCliModal({
             </pre>
           </div>
 
-          {/* Step 2: Pairing code form (Safari / Hugging Face Spaces iframe fallback) */}
+          {/* Step 2: Pairing code form (Safari / strict browser fallback) */}
           <div className="card" style={{ padding: '0.95rem' }}>
             <h2 id={`${uid}-pair-heading`} style={{ margin: '0 0 0.35rem', fontSize: '0.92rem' }}>
-              2단계. 자동 감지가 안 될 때 — 터미널의 6자리 페어링 코드로 연결 (Safari · Hugging Face 호환)
+              2단계. 자동 감지가 안 될 때 — 터미널의 6자리 페어링 코드로 연결 (Safari · 보안 브라우저 호환)
             </h2>
             <p id={`${uid}-pair-help`} style={{ margin: '0 0 0.7rem', fontSize: '0.81rem', color: 'var(--text-muted)' }}>
-              Chrome·Edge는 1단계 실행 직후 자동으로 감지됩니다. Safari 또는 Hugging Face Spaces 임베드 화면에서는 터미널에 표시된
+              Chrome·Edge는 1단계 실행 직후 자동으로 감지됩니다. Safari나 로컬 네트워크 접근이 차단된 브라우저에서는 터미널에 표시된
               6자리 연결 코드(예: <code>A7K9M2</code>)를 입력하거나 원클릭 연결 주소를 여세요.
             </p>
 

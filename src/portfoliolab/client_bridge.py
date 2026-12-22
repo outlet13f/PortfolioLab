@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 """PortfolioLab Local PC CLI Bridge (Zero-dependency Python 3.9+ standard library script).
 
-Allows a remote deployed PortfolioLab web server (Hugging Face Spaces, Render, etc.)
+Allows a remote deployed PortfolioLab web server (e.g. Render)
 to generate portfolios using the visitor's own local `gemini` or `claude` CLI:
   1) Localhost HTTP bridge (`http://127.0.0.1:8766`) with CORS + Private Network Access headers
      for automatic zero-code detection on the same PC.
   2) Outbound HTTPS long-poll pairing relay to the deployed server (`--server https://...`)
-     so Safari, Hugging Face Spaces iframes, and strict browsers work seamlessly via a 6-char code.
+     so Safari and strict browsers work seamlessly via a 6-char code.
 """
 
 from __future__ import annotations
@@ -15,8 +15,10 @@ import argparse
 import json
 import os
 import platform
+import re
 import shutil
 import socket
+import stat
 import subprocess
 import sys
 import threading
@@ -24,11 +26,13 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 DEFAULT_SERVER_URL = "__PORTFOLIOLAB_SERVER_URL__"
 DEFAULT_LOCAL_PORT = 8766
+DEFAULT_TOSS_BASE_URL = "https://openapi.tossinvest.com"
 
 
 def find_node_binary() -> str | None:
@@ -171,6 +175,7 @@ def detect_local_clis() -> dict:
                 "command": " ".join(cld_cmd) if cld_cmd else "",
             },
         },
+        "toss": get_toss_status(),
     }
 
 
@@ -301,6 +306,732 @@ def invoke_local_cli(
     }
 
 
+# ==================== TOSS SECURITIES OPEN API CLIENT (LOCAL PC ONLY) ====================
+
+
+def get_toss_config_path() -> Path:
+    custom = os.environ.get("PORTFOLIOLAB_TOSS_CONFIG", "").strip()
+    if custom:
+        return Path(custom).expanduser()
+    return Path.home() / ".portfoliolab" / "toss.json"
+
+
+def init_toss_config_template(config_path: Path | None = None) -> Path:
+    target = config_path or get_toss_config_path()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    if not target.exists():
+        template = {
+            "client_id": "여기에_토스증권_OPEN_API_CLIENT_ID_입력",
+            "client_secret": "여기에_토스증권_OPEN_API_CLIENT_SECRET_입력",
+            "account_seq": None,
+        }
+        target.write_text(json.dumps(template, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    if os.name != "nt":
+        try:
+            os.chmod(target, stat.S_IRUSR | stat.S_IWUSR)
+        except OSError:
+            pass
+    return target
+
+
+def _is_placeholder_cred(val: str) -> bool:
+    v = val.strip()
+    return (not v) or v.startswith("여기에_") or v.startswith("YOUR_")
+
+
+def load_toss_credentials() -> dict:
+    cfg_path = get_toss_config_path()
+    file_data: dict = {}
+    if cfg_path.exists():
+        try:
+            loaded = json.loads(cfg_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                file_data = loaded
+        except Exception:
+            file_data = {}
+
+    env_id = os.environ.get("TOSS_CLIENT_ID", "").strip()
+    env_sec = os.environ.get("TOSS_CLIENT_SECRET", "").strip()
+    env_seq = os.environ.get("TOSS_ACCOUNT_SEQ", "").strip()
+    env_url = os.environ.get("TOSS_BASE_URL", "").strip()
+
+    file_id = str(file_data.get("client_id") or "").strip()
+    file_sec = str(file_data.get("client_secret") or "").strip()
+    file_seq = file_data.get("account_seq")
+    file_url = str(file_data.get("base_url") or "").strip()
+
+    client_id = env_id if not _is_placeholder_cred(env_id) else ("" if _is_placeholder_cred(file_id) else file_id)
+    client_secret = env_sec if not _is_placeholder_cred(env_sec) else ("" if _is_placeholder_cred(file_sec) else file_sec)
+
+    account_seq: int | None = None
+    for cand_seq in (env_seq, file_seq):
+        if cand_seq is not None and str(cand_seq).strip() != "":
+            try:
+                account_seq = int(str(cand_seq).strip())
+                break
+            except ValueError:
+                pass
+
+    base_url = (env_url or file_url or DEFAULT_TOSS_BASE_URL).rstrip("/")
+    configured = bool(client_id and client_secret)
+    source = "환경변수(TOSS_CLIENT_ID)" if (env_id and env_sec) else (str(cfg_path) if configured else "")
+
+    hint = ""
+    if client_id:
+        hint = f"{client_id[:4]}****{client_id[-2:]}" if len(client_id) > 6 else f"{client_id[:2]}****"
+
+    return {
+        "configured": configured,
+        "client_id": client_id,
+        "client_secret": client_secret,
+        "client_id_hint": hint,
+        "default_account_seq": account_seq,
+        "base_url": base_url,
+        "source": source,
+        "config_path": str(cfg_path),
+    }
+
+
+def get_toss_status() -> dict:
+    creds = load_toss_credentials()
+    return {
+        "configured": creds["configured"],
+        "client_id_hint": creds["client_id_hint"],
+        "default_account_seq": creds["default_account_seq"],
+        "source": creds["source"],
+        "config_path": creds["config_path"],
+    }
+
+
+def _mask_account_no(raw_no: str) -> str:
+    s = str(raw_no or "").strip()
+    if len(s) <= 4:
+        return s
+    return f"{s[:3]}****{s[-3:]}"
+
+
+def _parse_num(val: object, default: float = 0.0) -> float:
+    if val is None:
+        return default
+    if isinstance(val, (int, float)):
+        return float(val)
+    if isinstance(val, dict):
+        for k in ("amount", "value", "cashBuyingPower", "buyingPower", "orderableAmount", "price"):
+            if k in val:
+                return _parse_num(val[k], default)
+        return default
+    s = str(val).strip().replace(",", "").replace("%", "")
+    if not s:
+        return default
+    try:
+        return float(s)
+    except ValueError:
+        return default
+
+
+def _normalize_toss_symbol(raw_sym: str) -> str:
+    s = str(raw_sym or "").strip().upper()
+    if re.fullmatch(r"A\d{6}", s):
+        return s[1:]
+    if s.endswith((".KS", ".KQ")) and len(s) == 9 and s[:6].isdigit():
+        return s[:6]
+    return s
+
+
+def round_krx_tick_price(price: float, is_etf: bool = True) -> int:
+    px = max(1, int(round(price)))
+    if px < 2000:
+        return px
+    if is_etf:
+        return max(5, (px // 5) * 5)
+    if px < 5000:
+        step = 5
+    elif px < 20000:
+        step = 10
+    elif px < 50000:
+        step = 50
+    elif px < 200000:
+        step = 100
+    elif px < 500000:
+        step = 500
+    else:
+        step = 1000
+    return max(step, (px // step) * step)
+
+
+def format_toss_limit_price(price: float, market: str, is_etf: bool = True) -> str:
+    if market == "KR":
+        return str(round_krx_tick_price(price, is_etf=is_etf))
+    if price >= 1.0:
+        return f"{price:.2f}"
+    return f"{price:.4f}"
+
+
+class TossBrokerClient:
+    """Standard-library Toss Securities Open API client running strictly on the user's PC."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._access_token: str = ""
+        self._token_expires_at: float = 0.0
+        self._cred_fingerprint: str = ""
+
+    def _get_token(self, creds: dict) -> str:
+        if not creds["configured"]:
+            raise RuntimeError(
+                f"토스증권 Open API 키가 설정되지 않았습니다. 내 PC의 '{creds['config_path']}' 파일 또는 "
+                "TOSS_CLIENT_ID / TOSS_CLIENT_SECRET 환경변수를 설정해 주세요. "
+                "(초기 템플릿 생성: python3 bridge.py --init-toss)"
+            )
+
+        fp = f"{creds['base_url']}::{creds['client_id']}::{creds['client_secret']}"
+        now = time.monotonic()
+        with self._lock:
+            if self._access_token and self._cred_fingerprint == fp and now < self._token_expires_at - 60.0:
+                return self._access_token
+
+            form_body = urllib.parse.urlencode(
+                {
+                    "grant_type": "client_credentials",
+                    "client_id": creds["client_id"],
+                    "client_secret": creds["client_secret"],
+                }
+            ).encode("utf-8")
+            req = urllib.request.Request(
+                f"{creds['base_url']}/oauth2/token",
+                data=form_body,
+                headers={
+                    "Content-Type": "application/x-www-form-urlencoded",
+                    "Accept": "application/json",
+                },
+                method="POST",
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=15.0) as resp:
+                    data = json.loads(resp.read().decode("utf-8"))
+            except urllib.error.HTTPError as exc:
+                detail = exc.read().decode("utf-8", errors="ignore")[:250]
+                if exc.code == 403:
+                    raise RuntimeError(
+                        "토스증권 API 접근이 거부되었습니다(403 Forbidden). "
+                        "토스증권 Open API 설정(openapi.tossinvest.com)에 현재 내 PC의 공인 IP가 허용 IP로 등록되어 있는지 확인해 주세요."
+                    ) from exc
+                if exc.code == 401:
+                    raise RuntimeError(
+                        "토스증권 인증 실패(401). Client ID 또는 Client Secret이 올바른지 확인해 주세요."
+                    ) from exc
+                raise RuntimeError(f"토스증권 토큰 발급 실패 (HTTP {exc.code}): {detail}") from exc
+            except Exception as exc:
+                raise RuntimeError(f"토스증권 인증 서버 연결 실패: {exc}") from exc
+
+            token = str(data.get("access_token") or (data.get("result") or {}).get("access_token") or "").strip()
+            if not token:
+                raise RuntimeError("토스증권 응답에서 access_token을 찾을 수 없습니다.")
+            expires_in = float(_parse_num(data.get("expires_in"), 3600.0))
+            self._access_token = token
+            self._token_expires_at = time.monotonic() + max(120.0, expires_in)
+            self._cred_fingerprint = fp
+            return token
+
+    def _api_request(
+        self,
+        creds: dict,
+        path: str,
+        method: str = "GET",
+        account_seq: int | None = None,
+        payload: dict | None = None,
+    ) -> dict:
+        token = self._get_token(creds)
+        headers = {
+            "Authorization": f"Bearer {token}",
+            "Accept": "application/json",
+        }
+        if account_seq is not None:
+            headers["X-Tossinvest-Account"] = str(account_seq)
+        body: bytes | None = None
+        if payload is not None:
+            body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            headers["Content-Type"] = "application/json; charset=utf-8"
+
+        req = urllib.request.Request(f"{creds['base_url']}{path}", data=body, headers=headers, method=method)
+        try:
+            with urllib.request.urlopen(req, timeout=20.0) as resp:
+                raw = resp.read().decode("utf-8")
+                return json.loads(raw) if raw.strip() else {}
+        except urllib.error.HTTPError as exc:
+            err_body = exc.read().decode("utf-8", errors="ignore")
+            msg = err_body[:300]
+            try:
+                err_json = json.loads(err_body)
+                if isinstance(err_json, dict):
+                    msg = str(
+                        err_json.get("message")
+                        or err_json.get("error_description")
+                        or err_json.get("detail")
+                        or err_json.get("error")
+                        or msg
+                    )
+            except Exception:
+                pass
+            if exc.code == 403:
+                raise RuntimeError(f"토스증권 API 권한/허용 IP 오류(403): {msg}") from exc
+            raise RuntimeError(f"토스증권 API 요청 실패 (HTTP {exc.code}): {msg}") from exc
+
+    def list_accounts(self, creds: dict | None = None) -> list[dict]:
+        c = creds or load_toss_credentials()
+        data = self._api_request(c, "/api/v1/accounts", method="GET")
+        raw_res = data.get("result", data)
+        if isinstance(raw_res, dict):
+            raw_list = raw_res.get("accounts") or raw_res.get("items") or []
+        elif isinstance(raw_res, list):
+            raw_list = raw_res
+        else:
+            raw_list = []
+
+        accounts: list[dict] = []
+        for item in raw_list:
+            if not isinstance(item, dict) or item.get("accountSeq") is None:
+                continue
+            seq = int(item["accountSeq"])
+            acc_type = str(item.get("accountType") or "BROKERAGE").upper()
+            masked = _mask_account_no(str(item.get("accountNo") or seq))
+            if "ISA" in acc_type:
+                mapped = "ISA"
+            elif "IRP" in acc_type:
+                mapped = "IRP"
+            elif "PENSION" in acc_type or "ANNUITY" in acc_type:
+                mapped = "PENSION"
+            else:
+                mapped = "GENERAL"
+            name = str(item.get("accountName") or acc_type)
+            accounts.append(
+                {
+                    "account_seq": seq,
+                    "account_no_masked": masked,
+                    "account_type": acc_type,
+                    "mapped_account_type": mapped,
+                    "label": f"{name} ({masked} · #{seq})",
+                }
+            )
+        return accounts
+
+    def _resolve_account(self, creds: dict, requested_seq: int | None) -> tuple[int, str, list[dict]]:
+        accounts = self.list_accounts(creds)
+        if not accounts:
+            raise RuntimeError("토스증권에서 조회 가능한 계좌가 없습니다.")
+        target_seq = requested_seq if requested_seq is not None else creds["default_account_seq"]
+        if target_seq is not None:
+            matched = next((a for a in accounts if a["account_seq"] == int(target_seq)), None)
+            if matched:
+                return matched["account_seq"], matched["mapped_account_type"], accounts
+        first = accounts[0]
+        return first["account_seq"], first["mapped_account_type"], accounts
+
+    def _get_buying_power(self, creds: dict, account_seq: int, currency: str) -> float:
+        try:
+            res = self._api_request(
+                creds,
+                f"/api/v1/buying-power?currency={urllib.parse.quote(currency)}",
+                method="GET",
+                account_seq=account_seq,
+            )
+            inner = res.get("result", res)
+            if isinstance(inner, dict):
+                for key in ("cashBuyingPower", "buyingPower", "orderableAmount", "amount"):
+                    if key in inner:
+                        return max(0.0, _parse_num(inner[key], 0.0))
+            return max(0.0, _parse_num(inner, 0.0))
+        except Exception:
+            return 0.0
+
+    def sync_account(self, account_seq: int | None = None) -> dict:
+        creds = load_toss_credentials()
+        seq, mapped_acc_type, accounts = self._resolve_account(creds, account_seq)
+        hold_data = self._api_request(creds, "/api/v1/holdings", method="GET", account_seq=seq)
+        raw_res = hold_data.get("result", hold_data)
+        if isinstance(raw_res, dict):
+            raw_items = raw_res.get("items") or raw_res.get("holdings") or []
+        elif isinstance(raw_res, list):
+            raw_items = raw_res
+        else:
+            raw_items = []
+
+        holdings: list[dict] = []
+        for it in raw_items:
+            if not isinstance(it, dict):
+                continue
+            sym = _normalize_toss_symbol(str(it.get("symbol") or it.get("ticker") or ""))
+            qty = _parse_num(it.get("quantity") or it.get("holdingQuantity"), 0.0)
+            if not sym or qty <= 0:
+                continue
+            is_kr = bool(re.fullmatch(r"\d{6}", sym)) or str(it.get("market") or "").upper() in ("KR", "KRX", "NXT")
+            mkt = "KR" if is_kr else "US"
+            cur = str(it.get("currency") or ("KRW" if is_kr else "USD")).upper()
+            if cur not in ("KRW", "USD"):
+                cur = "KRW" if is_kr else "USD"
+            avg_px = _parse_num(it.get("averagePurchasePrice") or it.get("averagePrice") or it.get("avgPrice"), 0.0)
+            last_px = _parse_num(it.get("lastPrice") or it.get("currentPrice") or avg_px, avg_px)
+            holdings.append(
+                {
+                    "ticker": sym,
+                    "name": str(it.get("name") or it.get("symbolName") or sym),
+                    "market": mkt,
+                    "currency": cur,
+                    "account_type": mapped_acc_type,
+                    "quantity": qty,
+                    "avg_cost": round(avg_px, 4 if cur == "USD" else 0),
+                    "current_price": round(last_px, 4 if cur == "USD" else 0) if last_px > 0 else None,
+                }
+            )
+
+        cash_krw = round(self._get_buying_power(creds, seq, "KRW"), 0)
+        cash_usd = round(self._get_buying_power(creds, seq, "USD"), 2)
+
+        return {
+            "ok": True,
+            "accounts": accounts,
+            "selected_account_seq": seq,
+            "holdings": holdings,
+            "cash_krw": cash_krw,
+            "cash_usd": cash_usd,
+        }
+
+    def list_orders(self, account_seq: int | None = None, status_filter: str = "OPEN") -> dict:
+        creds = load_toss_credentials()
+        seq, _, accounts = self._resolve_account(creds, account_seq)
+        st = "CLOSED" if str(status_filter).upper() == "CLOSED" else "OPEN"
+        res = self._api_request(creds, f"/api/v1/orders?status={st}", method="GET", account_seq=seq)
+        raw_res = res.get("result", res)
+        if isinstance(raw_res, dict):
+            items = raw_res.get("items") or raw_res.get("orders") or []
+        elif isinstance(raw_res, list):
+            items = raw_res
+        else:
+            items = []
+
+        orders_out: list[dict] = []
+        for o in items:
+            if not isinstance(o, dict):
+                continue
+            orders_out.append(
+                {
+                    "order_id": str(o.get("orderId") or o.get("id") or ""),
+                    "client_order_id": str(o.get("clientOrderId") or ""),
+                    "symbol": _normalize_toss_symbol(str(o.get("symbol") or "")),
+                    "name": str(o.get("name") or o.get("symbol") or ""),
+                    "side": str(o.get("side") or ""),
+                    "order_type": str(o.get("orderType") or ""),
+                    "status": str(o.get("status") or st),
+                    "quantity": _parse_num(o.get("quantity"), 0.0),
+                    "filled_quantity": _parse_num(o.get("filledQuantity") or o.get("executedQuantity"), 0.0),
+                    "price": _parse_num(o.get("price"), 0.0),
+                }
+            )
+        return {
+            "ok": True,
+            "selected_account_seq": seq,
+            "accounts": accounts,
+            "status_filter": st,
+            "orders": orders_out,
+        }
+
+    def cancel_order(self, order_id: str, account_seq: int | None = None) -> dict:
+        oid = str(order_id or "").strip()
+        if not oid:
+            raise ValueError("취소할 주문 ID(order_id)가 비어 있습니다.")
+        creds = load_toss_credentials()
+        seq, _, _ = self._resolve_account(creds, account_seq)
+        res = self._api_request(
+            creds,
+            f"/api/v1/orders/{urllib.parse.quote(oid)}/cancel",
+            method="POST",
+            account_seq=seq,
+            payload={},
+        )
+        return {"ok": True, "order_id": oid, "selected_account_seq": seq, "raw": res.get("result", res)}
+
+    def execute_orders(self, req_data: dict) -> dict:
+        dry_run = bool(req_data.get("dry_run", True))
+        confirm_live = bool(req_data.get("confirm_live", False))
+        halt_on_sell_err = bool(req_data.get("halt_buy_on_sell_error", True))
+        account_seq_req = req_data.get("account_seq")
+        req_seq = int(account_seq_req) if account_seq_req is not None and str(account_seq_req).strip() != "" else None
+        fx_rate = max(1.0, float(_parse_num(req_data.get("fx_usdkrw"), 1380.0)))
+        max_total_krw = max(100_000.0, float(_parse_num(req_data.get("max_total_krw"), 200_000_000.0)))
+
+        if not dry_run and not confirm_live:
+            raise ValueError("실전 주문 전송은 2단계 최종 승인(confirm_live=true)이 체크되어야만 실행됩니다.")
+
+        raw_orders = req_data.get("orders")
+        if not isinstance(raw_orders, list) or not raw_orders:
+            raise ValueError("전송할 주문 목록이 비어 있습니다.")
+
+        # Validate & sort SELL first -> BUY second
+        prepared: list[dict] = []
+        gross_krw = 0.0
+        net_need_krw = 0.0
+        net_need_usd = 0.0
+
+        for idx, item in enumerate(raw_orders, start=1):
+            if not isinstance(item, dict):
+                continue
+            sym = _normalize_toss_symbol(str(item.get("symbol") or item.get("ticker") or ""))
+            side = str(item.get("side") or "").upper()
+            order_type = str(item.get("order_type") or item.get("orderType") or "LIMIT").upper()
+            qty_int = int(round(_parse_num(item.get("quantity"), 0.0)))
+            raw_px = _parse_num(item.get("price"), 0.0)
+            is_kr = bool(re.fullmatch(r"\d{6}", sym)) or str(item.get("market") or "").upper() == "KR"
+            mkt = "KR" if is_kr else "US"
+            cur = "KRW" if is_kr else "USD"
+            is_etf = bool(item.get("is_etf", True))
+
+            if not sym:
+                raise ValueError(f"{idx}번째 주문의 종목코드(symbol)가 비어 있습니다.")
+            if side not in ("SELL", "BUY"):
+                raise ValueError(f"{sym}: 매매 구분(side)은 BUY 또는 SELL이어야 합니다.")
+            if order_type not in ("LIMIT", "MARKET"):
+                raise ValueError(f"{sym}: 주문 유형(orderType)은 LIMIT 또는 MARKET이어야 합니다.")
+            if qty_int < 1:
+                raise ValueError(f"{sym}: 주문 수량은 1주 이상 정수여야 합니다.")
+            if order_type == "LIMIT" and raw_px <= 0:
+                raise ValueError(f"{sym}: 지정가(LIMIT) 주문은 0보다 큰 주문 단가가 필요합니다.")
+
+            formatted_px = format_toss_limit_price(raw_px, mkt, is_etf=is_etf) if order_type == "LIMIT" else None
+            eff_px = float(formatted_px) if formatted_px is not None else max(raw_px, 0.0)
+            est_native = eff_px * qty_int
+            est_krw = est_native if cur == "KRW" else est_native * fx_rate
+            gross_krw += est_krw
+            if cur == "KRW":
+                net_need_krw += est_native if side == "BUY" else -est_native
+            else:
+                net_need_usd += est_native if side == "BUY" else -est_native
+
+            toss_payload: dict[str, str] = {
+                "clientOrderId": f"plab-{int(time.time())}-{idx}-{uuid.uuid4().hex[:6]}",
+                "symbol": sym,
+                "side": side,
+                "orderType": order_type,
+                "quantity": str(qty_int),
+            }
+            if formatted_px is not None:
+                toss_payload["price"] = formatted_px
+
+            prepared.append(
+                {
+                    "symbol": sym,
+                    "name": str(item.get("name") or sym),
+                    "market": mkt,
+                    "currency": cur,
+                    "side": side,
+                    "order_type": order_type,
+                    "quantity": qty_int,
+                    "formatted_price": formatted_px,
+                    "est_amount_native": round(est_native, 2 if cur == "USD" else 0),
+                    "toss_payload": toss_payload,
+                }
+            )
+
+        if not prepared:
+            raise ValueError("유효한 주문 항목이 없습니다.")
+
+        if gross_krw > max_total_krw:
+            raise ValueError(
+                f"1회 주문 안전 한도({max_total_krw:,.0f}원)를 초과했습니다 (요청 총액 약 {gross_krw:,.0f}원). "
+                "안전 한도를 조정하거나 주문을 나누어 실행해 주세요."
+            )
+
+        # SELL orders always precede BUY orders to free up buying power first
+        prepared.sort(key=lambda x: (0 if x["side"] == "SELL" else 1, x["symbol"]))
+
+        creds = load_toss_credentials()
+        cash_note = ""
+        resolved_seq: int | None = req_seq
+
+        if dry_run:
+            if creds["configured"]:
+                try:
+                    seq, _, _ = self._resolve_account(creds, req_seq)
+                    resolved_seq = seq
+                    avail_krw = self._get_buying_power(creds, seq, "KRW")
+                    avail_usd = self._get_buying_power(creds, seq, "USD")
+                    warnings_list: list[str] = []
+                    if net_need_krw > avail_krw + 1:
+                        warnings_list.append(
+                            f"원화 순매수 필요액(₩{net_need_krw:,.0f})이 현재 원화 매수가능금액(₩{avail_krw:,.0f})보다 큽니다"
+                        )
+                    if net_need_usd > avail_usd + 0.01:
+                        warnings_list.append(
+                            f"달러 순매수 필요액(${net_need_usd:,.2f})이 현재 달러 매수가능금액(${avail_usd:,.2f})보다 큽니다 (토스 원화자동환전 여부에 따라 다를 수 있음)"
+                        )
+                    cash_note = (
+                        " · ".join(warnings_list)
+                        if warnings_list
+                        else f"토스 계좌(#{seq}) 인증 및 예수금 확인 통과 (매수가능 ₩{avail_krw:,.0f} / ${avail_usd:,.2f})"
+                    )
+                except Exception as exc:
+                    cash_note = f"주문 규격 검증 완료 (실시간 계좌 대조 실패: {exc})"
+            else:
+                cash_note = (
+                    f"로컬 주문 규격·호가단위 검증 완료 (실계좌 연동을 위해 내 PC '{creds['config_path']}'에 키를 등록하세요)"
+                )
+
+            results = [
+                {
+                    "symbol": p["symbol"],
+                    "name": p["name"],
+                    "side": p["side"],
+                    "order_type": p["order_type"],
+                    "quantity": p["quantity"],
+                    "price": p["formatted_price"] or "시장가",
+                    "currency": p["currency"],
+                    "est_amount_native": p["est_amount_native"],
+                    "status": "DRY_RUN_OK",
+                    "order_id": "",
+                    "client_order_id": p["toss_payload"]["clientOrderId"],
+                    "message": "가상 검증 통과 (실제 주문 미전송)",
+                    "toss_payload": p["toss_payload"],
+                }
+                for p in prepared
+            ]
+            return {
+                "ok": True,
+                "dry_run": True,
+                "selected_account_seq": resolved_seq,
+                "submitted_count": 0,
+                "failed_count": 0,
+                "skipped_count": 0,
+                "gross_order_krw": round(gross_krw, 0),
+                "cash_check_note": cash_note,
+                "results": results,
+            }
+
+        # Live execution mode (`dry_run == False` and `confirm_live == True`)
+        seq, _, _ = self._resolve_account(creds, req_seq)
+        resolved_seq = seq
+        results = []
+        sell_failed = False
+        submitted_count = 0
+        failed_count = 0
+        skipped_count = 0
+
+        for i, p in enumerate(prepared):
+            if p["side"] == "BUY" and sell_failed and halt_on_sell_err:
+                skipped_count += 1
+                results.append(
+                    {
+                        "symbol": p["symbol"],
+                        "name": p["name"],
+                        "side": p["side"],
+                        "order_type": p["order_type"],
+                        "quantity": p["quantity"],
+                        "price": p["formatted_price"] or "시장가",
+                        "currency": p["currency"],
+                        "est_amount_native": p["est_amount_native"],
+                        "status": "SKIPPED",
+                        "order_id": "",
+                        "client_order_id": p["toss_payload"]["clientOrderId"],
+                        "message": "선행 매도 주문 실패로 예수금 부족 방지를 위해 매수 주문을 자동 중단했습니다.",
+                        "toss_payload": p["toss_payload"],
+                    }
+                )
+                continue
+
+            if i > 0:
+                # Respect Toss Open API rate limit (3 req/s during 09:00-09:10 KST market open)
+                time.sleep(0.4)
+
+            try:
+                api_res = self._api_request(
+                    creds,
+                    "/api/v1/orders",
+                    method="POST",
+                    account_seq=seq,
+                    payload=p["toss_payload"],
+                )
+                inner = api_res.get("result", api_res)
+                ord_id = ""
+                if isinstance(inner, dict):
+                    ord_id = str(inner.get("orderId") or inner.get("id") or "")
+                submitted_count += 1
+                results.append(
+                    {
+                        "symbol": p["symbol"],
+                        "name": p["name"],
+                        "side": p["side"],
+                        "order_type": p["order_type"],
+                        "quantity": p["quantity"],
+                        "price": p["formatted_price"] or "시장가",
+                        "currency": p["currency"],
+                        "est_amount_native": p["est_amount_native"],
+                        "status": "SUBMITTED",
+                        "order_id": ord_id,
+                        "client_order_id": p["toss_payload"]["clientOrderId"],
+                        "message": f"토스증권 주문 접수 완료{f' (#{ord_id})' if ord_id else ''}",
+                        "toss_payload": p["toss_payload"],
+                    }
+                )
+            except Exception as exc:
+                failed_count += 1
+                if p["side"] == "SELL":
+                    sell_failed = True
+                results.append(
+                    {
+                        "symbol": p["symbol"],
+                        "name": p["name"],
+                        "side": p["side"],
+                        "order_type": p["order_type"],
+                        "quantity": p["quantity"],
+                        "price": p["formatted_price"] or "시장가",
+                        "currency": p["currency"],
+                        "est_amount_native": p["est_amount_native"],
+                        "status": "FAILED",
+                        "order_id": "",
+                        "client_order_id": p["toss_payload"]["clientOrderId"],
+                        "message": str(exc),
+                        "toss_payload": p["toss_payload"],
+                    }
+                )
+
+        return {
+            "ok": failed_count == 0,
+            "dry_run": False,
+            "selected_account_seq": resolved_seq,
+            "submitted_count": submitted_count,
+            "failed_count": failed_count,
+            "skipped_count": skipped_count,
+            "gross_order_krw": round(gross_krw, 0),
+            "cash_check_note": f"실전 주문 전송 완료 (접수 {submitted_count}건 · 실패 {failed_count}건 · 중단 {skipped_count}건)",
+            "results": results,
+        }
+
+
+TOSS_CLIENT = TossBrokerClient()
+
+
+def handle_toss_action(action: str, payload: dict | None = None) -> dict:
+    data = payload or {}
+    try:
+        if action == "toss_status":
+            return {"ok": True, **get_toss_status()}
+        if action == "toss_sync":
+            raw_seq = data.get("account_seq")
+            seq = int(raw_seq) if raw_seq is not None and str(raw_seq).strip() != "" else None
+            return TOSS_CLIENT.sync_account(account_seq=seq)
+        if action == "toss_execute":
+            return TOSS_CLIENT.execute_orders(data)
+        if action == "toss_list_orders":
+            raw_seq = data.get("account_seq")
+            seq = int(raw_seq) if raw_seq is not None and str(raw_seq).strip() != "" else None
+            return TOSS_CLIENT.list_orders(account_seq=seq, status_filter=str(data.get("status_filter") or "OPEN"))
+        if action == "toss_cancel_order":
+            raw_seq = data.get("account_seq")
+            seq = int(raw_seq) if raw_seq is not None and str(raw_seq).strip() != "" else None
+            return TOSS_CLIENT.cancel_order(order_id=str(data.get("order_id") or ""), account_seq=seq)
+        return {"ok": False, "error": f"지원하지 않는 토스 브리지 작업입니다: {action}"}
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)}
+
+
 def _normalize_origin(url: str) -> str:
     if not url or url.startswith("__PORTFOLIOLAB_"):
         return ""
@@ -332,9 +1063,6 @@ class BridgeState:
         if host in ("127.0.0.1", "localhost", "::1"):
             return True
         if norm in self.allowed_origins:
-            return True
-        # Allow Hugging Face Spaces wrapper origin when paired to an *.hf.space app
-        if any(o.endswith(".hf.space") for o in self.allowed_origins) and host == "huggingface.co":
             return True
         return False
 
@@ -395,6 +1123,10 @@ def make_http_handler(state: BridgeState) -> type[BaseHTTPRequestHandler]:
                 )
                 return
 
+            if self.path.startswith("/toss/status"):
+                self._write_json(200, {"ok": True, **get_toss_status()})
+                return
+
             self._write_json(404, {"ok": False, "error": "Not found"})
 
         def do_POST(self) -> None:
@@ -403,16 +1135,33 @@ def make_http_handler(state: BridgeState) -> type[BaseHTTPRequestHandler]:
                 self._write_json(403, {"ok": False, "error": "허용되지 않은 Origin입니다."})
                 return
 
-            if not self.path.startswith("/invoke"):
-                self._write_json(404, {"ok": False, "error": "Not found"})
-                return
-
             try:
                 length = int(self.headers.get("Content-Length", "0"))
                 raw = self.rfile.read(min(length, 2_000_000))
-                data = json.loads(raw.decode("utf-8"))
+                data = json.loads(raw.decode("utf-8")) if raw.strip() else {}
             except Exception:
                 self._write_json(400, {"ok": False, "error": "잘못된 JSON 요청입니다."})
+                return
+
+            toss_route_map = {
+                "/toss/sync": "toss_sync",
+                "/toss/orders/execute": "toss_execute",
+                "/toss/orders/list": "toss_list_orders",
+                "/toss/orders/cancel": "toss_cancel_order",
+            }
+            matched_toss_action = next(
+                (act for prefix, act in toss_route_map.items() if self.path.startswith(prefix)),
+                None,
+            )
+            if matched_toss_action is not None:
+                print(f"🏦 [로컬 토스증권 API] {matched_toss_action} 요청 처리 중...", flush=True)
+                res = handle_toss_action(matched_toss_action, data)
+                status_code = 200 if ("results" in res or res.get("ok")) else 400
+                self._write_json(status_code, res)
+                return
+
+            if not self.path.startswith("/invoke"):
+                self._write_json(404, {"ok": False, "error": "Not found"})
                 return
 
             provider = str(data.get("provider", "auto"))
@@ -527,6 +1276,8 @@ def run_relay_loop(state: BridgeState, preferred_code: str = "") -> None:
                 continue
 
             job_id = str(job.get("job_id", ""))
+            action = str(job.get("action") or "ai_cli")
+            job_payload = job.get("payload") if isinstance(job.get("payload"), dict) else {}
             provider = str(job.get("provider", "auto"))
             prompt = str(job.get("prompt", ""))
             gemini_model = str(job.get("gemini_model", "gemini-3-flash"))
@@ -534,6 +1285,8 @@ def run_relay_loop(state: BridgeState, preferred_code: str = "") -> None:
 
             def _handle_job(
                 jid: str,
+                act: str,
+                j_pay: dict,
                 prov: str,
                 prm: str,
                 g_mod: str,
@@ -541,30 +1294,50 @@ def run_relay_loop(state: BridgeState, preferred_code: str = "") -> None:
                 code_snap: str,
                 sec_snap: str,
             ) -> None:
-                print(f"⚡ [원격 웹 요청] 내 PC CLI 설계 실행 중... (provider={prov})", flush=True)
-                res = invoke_local_cli(
-                    provider=prov,
-                    prompt=prm,
-                    gemini_model=g_mod,
-                    claude_model=c_mod,
-                )
-                if res.get("ok"):
-                    print(f"✅ [완료] {res.get('provider_used')}", flush=True)
+                if act.startswith("toss_"):
+                    print(f"🏦 [원격 웹 요청] 내 PC 토스증권 API 실행 중... ({act})", flush=True)
+                    t_res = handle_toss_action(act, j_pay)
+                    ok_flag = bool("results" in t_res or t_res.get("ok"))
+                    if ok_flag:
+                        print(f"✅ [토스증권 완료] {act}", flush=True)
+                    else:
+                        print(f"⚠️ [토스증권 실패] {t_res.get('error')}", flush=True)
+                    result_body = {
+                        "code": code_snap,
+                        "job_id": jid,
+                        "ok": ok_flag,
+                        "provider_used": "내 PC 토스증권 Open API",
+                        "raw_output": "",
+                        "error": str(t_res.get("error") or ""),
+                        "data": t_res,
+                    }
                 else:
-                    print(f"⚠️ [실패] {res.get('error')}", flush=True)
+                    print(f"⚡ [원격 웹 요청] 내 PC CLI 설계 실행 중... (provider={prov})", flush=True)
+                    res = invoke_local_cli(
+                        provider=prov,
+                        prompt=prm,
+                        gemini_model=g_mod,
+                        claude_model=c_mod,
+                    )
+                    if res.get("ok"):
+                        print(f"✅ [완료] {res.get('provider_used')}", flush=True)
+                    else:
+                        print(f"⚠️ [실패] {res.get('error')}", flush=True)
+                    result_body = {
+                        "code": code_snap,
+                        "job_id": jid,
+                        "ok": bool(res.get("ok")),
+                        "provider_used": str(res.get("provider_used", "")),
+                        "raw_output": str(res.get("raw_output", "")),
+                        "error": str(res.get("error", "")),
+                        "data": {},
+                    }
                 try:
                     _http_json(
                         f"{state.server_url}/api/cli-bridge/result",
                         method="POST",
                         headers={"X-Bridge-Secret": sec_snap},
-                        payload={
-                            "code": code_snap,
-                            "job_id": jid,
-                            "ok": bool(res.get("ok")),
-                            "provider_used": str(res.get("provider_used", "")),
-                            "raw_output": str(res.get("raw_output", "")),
-                            "error": str(res.get("error", "")),
-                        },
+                        payload=result_body,
                         timeout=20.0,
                     )
                 except Exception as post_exc:
@@ -572,7 +1345,7 @@ def run_relay_loop(state: BridgeState, preferred_code: str = "") -> None:
 
             threading.Thread(
                 target=_handle_job,
-                args=(job_id, provider, prompt, gemini_model, claude_model, current_code, bridge_secret),
+                args=(job_id, action, job_payload, provider, prompt, gemini_model, claude_model, current_code, bridge_secret),
                 daemon=True,
             ).start()
         except TimeoutError:
@@ -615,7 +1388,22 @@ def run_bridge_cli(argv: list[str] | None = None) -> None:
         action="store_true",
         help="모든 HTTPS 웹 Origin에서의 로컬 브리지 호출 허용",
     )
+    parser.add_argument(
+        "--init-toss",
+        action="store_true",
+        help="내 PC 전용 토스증권 Open API 키 설정 파일(~/.portfoliolab/toss.json) 템플릿 생성 후 종료",
+    )
     args = parser.parse_args(argv)
+
+    if args.init_toss:
+        cfg_file = init_toss_config_template()
+        print("=" * 64, flush=True)
+        print("🏦 토스증권 Open API 로컬 설정 파일 준비 완료", flush=True)
+        print(f"• 파일 위치 : {cfg_file}", flush=True)
+        print("• 설정 방법 : 위 파일을 열어 client_id / client_secret 값을 입력하고 저장하세요.", flush=True)
+        print("• 주의 사항 : https://openapi.tossinvest.com 개발자 설정에서 현재 내 PC 공인 IP를 허용 IP로 등록해야 합니다.", flush=True)
+        print("=" * 64, flush=True)
+        return
 
     server_origin = _normalize_origin(args.server)
     allowed_origins = {_normalize_origin(o) for o in args.allow_origin if _normalize_origin(o)}
@@ -633,9 +1421,10 @@ def run_bridge_cli(argv: list[str] | None = None) -> None:
     info = detect_local_clis()
     gem = info["ai_providers"]["gemini"]
     cld = info["ai_providers"]["claude"]
+    toss_st = info["toss"]
 
     print("=" * 64, flush=True)
-    print("🖥️  PortfolioLab 내 PC CLI 브리지 시작", flush=True)
+    print("🖥️  PortfolioLab 내 PC CLI & 토스증권 브리지 시작", flush=True)
     print("-" * 64, flush=True)
     print(f"• 실행 환경 : {info['platform']} ({info['hostname']})", flush=True)
     print(
@@ -644,6 +1433,10 @@ def run_bridge_cli(argv: list[str] | None = None) -> None:
     )
     print(
         f"• Claude CLI: {'사용 가능 (' + cld['command'] + ')' if cld['available'] else '미설치 / 미감지'}",
+        flush=True,
+    )
+    print(
+        f"• 토스증권  : {'키 설정됨 (' + toss_st['source'] + ')' if toss_st['configured'] else '미설정 (' + toss_st['config_path'] + ')'}",
         flush=True,
     )
 

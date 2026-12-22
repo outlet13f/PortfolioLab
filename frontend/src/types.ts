@@ -63,6 +63,30 @@ export interface PortfolioRecord {
   updated_at?: string | null;
 }
 
+export type PortfolioImportMode = 'merge' | 'append' | 'replace';
+
+export interface PortfolioBackupBundle {
+  format: string;
+  version: number;
+  exported_at: string;
+  count: number;
+  portfolios: PortfolioRecord[];
+}
+
+export interface PortfolioImportResponse {
+  added_count: number;
+  updated_count: number;
+  total_count: number;
+  portfolios: PortfolioRecord[];
+}
+
+export interface MarketRefreshResponse {
+  refreshed_tickers: string[];
+  latest_dates: Record<string, string>;
+  fx_usdkrw: number;
+  refreshed_at: string;
+}
+
 export interface HoldingItem {
   id?: number | null;
   ticker: string;
@@ -171,6 +195,99 @@ export interface AIPromptResponse {
   ps_claude_cmd: string;
 }
 
+export interface TossConfigStatus {
+  configured: boolean;
+  client_id_hint: string;
+  default_account_seq?: number | null;
+  source: string;
+  config_path: string;
+}
+
+export interface TossAccountInfo {
+  account_seq: number;
+  account_no_masked: string;
+  account_type: string;
+  mapped_account_type: AccountType;
+  label: string;
+}
+
+export interface TossSyncResponse {
+  ok: boolean;
+  accounts: TossAccountInfo[];
+  selected_account_seq: number;
+  holdings: HoldingItem[];
+  cash_krw: number;
+  cash_usd: number;
+}
+
+export interface TossOrderLineRequest {
+  symbol: string;
+  name: string;
+  market: MarketType;
+  currency: CurrencyCode;
+  side: 'BUY' | 'SELL';
+  order_type: 'LIMIT' | 'MARKET';
+  quantity: number;
+  price: number;
+  is_etf: boolean;
+}
+
+export interface TossOrderExecutionItem {
+  symbol: string;
+  name: string;
+  side: 'BUY' | 'SELL';
+  order_type: 'LIMIT' | 'MARKET';
+  quantity: number;
+  price: string;
+  currency: CurrencyCode;
+  est_amount_native: number;
+  status: 'DRY_RUN_OK' | 'SUBMITTED' | 'FAILED' | 'SKIPPED';
+  order_id: string;
+  client_order_id: string;
+  message: string;
+  toss_payload: Record<string, string>;
+}
+
+export interface TossExecuteOrdersResponse {
+  ok: boolean;
+  dry_run: boolean;
+  selected_account_seq?: number | null;
+  submitted_count: number;
+  failed_count: number;
+  skipped_count: number;
+  gross_order_krw: number;
+  cash_check_note: string;
+  results: TossOrderExecutionItem[];
+}
+
+export interface TossOrderRecord {
+  order_id: string;
+  client_order_id: string;
+  symbol: string;
+  name: string;
+  side: string;
+  order_type: string;
+  status: string;
+  quantity: number;
+  filled_quantity: number;
+  price: number;
+}
+
+export interface TossOrdersListResponse {
+  ok: boolean;
+  selected_account_seq: number;
+  accounts: TossAccountInfo[];
+  status_filter: 'OPEN' | 'CLOSED';
+  orders: TossOrderRecord[];
+}
+
+export interface TossCancelOrderResponse {
+  ok: boolean;
+  order_id: string;
+  selected_account_seq: number;
+  raw?: unknown;
+}
+
 export interface ClientCLIProviderMap {
   gemini?: { available: boolean; command: string };
   claude?: { available: boolean; command: string };
@@ -183,6 +300,7 @@ export interface BridgeStatusResponse {
   platform: string;
   hostname: string;
   ai_providers: ClientCLIProviderMap;
+  toss?: TossConfigStatus;
   last_seen_sec?: number | null;
 }
 
@@ -195,6 +313,7 @@ export interface LocalhostBridgeHealth {
   platform: string;
   hostname: string;
   ai_providers: ClientCLIProviderMap;
+  toss?: TossConfigStatus;
 }
 
 export interface ModelOption {
@@ -358,6 +477,7 @@ export interface HealthStatus {
       default_model?: string;
     }
   >;
+  toss?: TossConfigStatus;
   fx_usdkrw: number;
 }
 

@@ -28,18 +28,22 @@ import {
   Plus,
   RefreshCw,
   Save,
+  ShieldCheck,
   Sparkles,
   Terminal,
   Trash2,
   TrendingUp,
   Unlock,
   Upload,
+  Wallet,
 } from 'lucide-react';
 import { api } from './api';
 import { ClientCliModal, useDialogLightDismiss } from './ClientCliModal';
 import { DiscoverPanel } from './DiscoverPanel';
 import { PresetEvidencePanel } from './PresetEvidence';
+import { SavedPortfoliosModal } from './SavedPortfoliosModal';
 import { SimulationComparePanel } from './SimulationComparePanel';
+import { TossBrokerModal } from './TossBrokerModal';
 import { MoneyInput, formatHumanAmount } from './MoneyInput';
 import type {
   AIDesignResponse,
@@ -56,6 +60,7 @@ import type {
   InterviewMessage,
   InvestorProfile,
   LocalhostBridgeHealth,
+  PortfolioImportMode,
   PortfolioProposal,
   PortfolioRecord,
   PresetEvidence,
@@ -249,8 +254,9 @@ export default function App() {
   const savedDialogRef = useRef<HTMLDialogElement | null>(null);
   const reportDialogRef = useRef<HTMLDialogElement | null>(null);
   const cliDialogRef = useRef<HTMLDialogElement | null>(null);
+  const tossDialogRef = useRef<HTMLDialogElement | null>(null);
+  const [tossModalTab, setTossModalTab] = useState<'execute' | 'sync' | 'orders'>('execute');
   useDialogLightDismiss(presetDialogRef);
-  useDialogLightDismiss(savedDialogRef);
   useDialogLightDismiss(reportDialogRef);
 
   const panelRefs = {
@@ -457,7 +463,7 @@ export default function App() {
   );
 
   const executeBacktest = useCallback(
-    async (targetAllocs = allocations, overrideCurrency?: CurrencyCode) => {
+    async (targetAllocs = allocations, overrideCurrency?: CurrencyCode, forceRefresh = false) => {
       if (targetAllocs.length === 0) return;
       setBtLoading(true);
       setStatusMsg(null);
@@ -470,8 +476,16 @@ export default function App() {
           base_currency: overrideCurrency ?? baseCurrency,
           rebalance_freq: rebalanceFreq,
           benchmark,
+          force_refresh: forceRefresh,
         });
         setBacktest(res);
+        if (forceRefresh) {
+          setHealth((prev) => (prev ? { ...prev, fx_usdkrw: res.fx_rate_used } : prev));
+          setStatusMsg({
+            type: 'info',
+            text: `12시간 캐시를 건너뛰고 최신 증시 시세(기준일 ${res.portfolio_metrics.end_date}) 및 환율(${res.fx_rate_used.toLocaleString()}원)을 새로 받아와 백테스트를 갱신했습니다.`,
+          });
+        }
       } catch (err) {
         setStatusMsg({ type: 'error', text: err instanceof Error ? err.message : '백테스트 오류' });
       } finally {
@@ -901,6 +915,42 @@ export default function App() {
     }
   };
 
+  const openTossModal = useCallback(
+    (mode: 'execute' | 'sync' | 'orders') => {
+      setTossModalTab(mode);
+      void probeLocalhostCli();
+      if (pairedBridge?.code) {
+        void connectPairingCode(pairedBridge.code, true);
+      }
+      tossDialogRef.current?.showModal();
+    },
+    [probeLocalhostCli, pairedBridge?.code, connectPairingCode],
+  );
+
+  const handleApplySyncedTossHoldings = useCallback(
+    async (syncedHoldings: HoldingItem[], additionalCashInBase: number | null) => {
+      const nextCash = additionalCashInBase !== null ? additionalCashInBase : additionalCash;
+      if (additionalCashInBase !== null) {
+        setAdditionalCash(additionalCashInBase);
+      }
+      const saved = await api.saveHoldings(syncedHoldings);
+      setHoldings(saved);
+      const reb = await api.calculateRebalance({
+        allocations,
+        holdings: saved,
+        additional_cash: nextCash,
+        base_currency: baseCurrency,
+        buy_only: buyOnly,
+      });
+      setRebalanceRes(reb);
+      setStatusMsg({
+        type: 'info',
+        text: `토스증권 계좌에서 ${saved.length}개 보유 종목을 동기화하고 리밸런싱 주문표를 계산했습니다.`,
+      });
+    },
+    [additionalCash, allocations, baseCurrency, buyOnly],
+  );
+
   const handleCsvUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
@@ -986,6 +1036,7 @@ export default function App() {
       overrideAllocs?: AllocationItem[],
       sigToRecord?: string,
       overrideRetirementEnabled?: boolean,
+      forceRefresh = false,
     ) => {
       const targetAllocs = overrideAllocs ?? selectedSimPortfolio.allocations;
       if (targetAllocs.length === 0) return;
@@ -1007,9 +1058,17 @@ export default function App() {
           retirement_years: retOn ? simRetirementYears : 0,
           monthly_withdrawal: retOn ? simMonthlyWithdrawal : 0,
           withdrawal_inflation_adjusted: simWithdrawalInflAdj,
+          force_refresh: forceRefresh,
         });
         setSimulationRes(res);
         lastSimulatedSigRef.current = sigToRecord ?? simPortfolioSig;
+        if (forceRefresh) {
+          setHealth((prev) => (prev ? { ...prev, fx_usdkrw: res.fx_rate_used } : prev));
+          setStatusMsg({
+            type: 'info',
+            text: `12시간 캐시를 건너뛰고 최신 증시 시세(기준일 ${res.basis?.data_end ?? '최신'}) 및 환율(${res.fx_rate_used.toLocaleString()}원)을 새로 받아와 시뮬레이션을 갱신했습니다.`,
+          });
+        }
       } catch (err) {
         setStatusMsg({ type: 'error', text: err instanceof Error ? err.message : '시뮬레이션 오류' });
       } finally {
@@ -1939,16 +1998,25 @@ export default function App() {
                 })}
               </div>
 
-              <button
-                type="button"
-                className="btn btn-primary"
-                style={{ inlineSize: '100%', marginBlockStart: '0.9rem' }}
-                disabled={btLoading || allocations.length === 0}
-                onClick={() => executeBacktest()}
-              >
-                <RefreshCw size={16} />
-                {btLoading ? '시세 조회 및 백테스트 계산 중...' : '백테스트 다시 실행'}
-              </button>
+              <div style={{ display: 'grid', gridTemplateColumns: '1fr auto', gap: '0.45rem', marginBlockStart: '0.9rem' }}>
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  disabled={btLoading || allocations.length === 0}
+                  onClick={() => void executeBacktest()}
+                >
+                  <RefreshCw size={16} aria-hidden="true" />
+                  {btLoading ? '시세 조회 및 백테스트 계산 중...' : '백테스트 다시 실행'}
+                </button>
+                <button
+                  type="button"
+                  className="btn"
+                  disabled={btLoading || allocations.length === 0}
+                  onClick={() => void executeBacktest(allocations, undefined, true)}
+                >
+                  <RefreshCw size={15} aria-hidden="true" /> 최신 시세 강제 새로고침
+                </button>
+              </div>
 
               {allocations.length > 0 && (
                 <div style={{ blockSize: 220, marginBlockStart: '0.75rem' }}>
@@ -2317,6 +2385,13 @@ export default function App() {
               </h2>
 
               <div className="btn-group" style={{ marginBlockEnd: '0.9rem' }}>
+                <button
+                  type="button"
+                  className="btn btn-sm btn-primary"
+                  onClick={() => openTossModal('sync')}
+                >
+                  <Wallet size={14} aria-hidden="true" /> 토스증권 잔고·예수금 동기화
+                </button>
                 <label className="btn btn-sm" style={{ cursor: 'pointer' }}>
                   <Upload size={14} /> 증권사 잔고 CSV 업로드
                   <input
@@ -2484,17 +2559,27 @@ export default function App() {
             </section>
 
             <section className="card" aria-labelledby={`${baseId}-reb-result-heading`}>
-              <div className="card-title">
+              <div className="card-title" style={{ flexWrap: 'wrap' }}>
                 <span id={`${baseId}-reb-result-heading`}>실전 리밸런싱 실행 주문표 ({portfolioName})</span>
-                {rebalanceRes && (
+                <div className="btn-group">
                   <button
                     type="button"
-                    className="btn btn-sm"
-                    onClick={() => api.downloadRebalanceCsv(rebalanceRes)}
+                    className="btn btn-sm btn-primary"
+                    onClick={() => openTossModal(rebalanceRes ? 'execute' : 'sync')}
                   >
-                    <Download size={14} /> 주문표 CSV 다운로드
+                    <ShieldCheck size={14} aria-hidden="true" />
+                    {rebalanceRes ? '토스증권 주문 연동 (가상검증 · 실전전송)' : '토스증권 Open API 연동'}
                   </button>
-                )}
+                  {rebalanceRes && (
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      onClick={() => api.downloadRebalanceCsv(rebalanceRes)}
+                    >
+                      <Download size={14} /> 주문표 CSV 다운로드
+                    </button>
+                  )}
+                </div>
               </div>
 
               {!rebalanceRes ? (
@@ -2596,6 +2681,45 @@ export default function App() {
                         ))}
                       </tbody>
                     </table>
+                  </div>
+
+                  <div
+                    className="cli-connect-box"
+                    style={{
+                      marginBlockStart: '0.95rem',
+                      marginBlockEnd: 0,
+                      display: 'flex',
+                      flexWrap: 'wrap',
+                      justifyContent: 'space-between',
+                      alignItems: 'center',
+                      gap: '0.65rem',
+                    }}
+                  >
+                    <div>
+                      <strong style={{ fontSize: '0.88rem', display: 'flex', alignItems: 'center', gap: '0.35rem' }}>
+                        <ShieldCheck size={16} color="#1d4ed8" aria-hidden="true" />
+                        토스증권 Open API 주문 실행기 (내 PC 로컬 키 보안 연동)
+                      </strong>
+                      <div style={{ fontSize: '0.8rem', color: 'var(--text-muted)', marginBlockStart: '0.15rem' }}>
+                        매도 우선 정렬 · KRX 호가단위 자동 보정 · 1단계 가상 검증(Dry-Run) 통과 후 2단계 승인으로 실전 주문을 전송합니다.
+                      </div>
+                    </div>
+                    <div className="btn-group">
+                      <button
+                        type="button"
+                        className="btn btn-sm btn-primary"
+                        onClick={() => openTossModal('execute')}
+                      >
+                        <ShieldCheck size={14} aria-hidden="true" /> 가상 검증 & 실전 주문창 열기
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-sm"
+                        onClick={() => openTossModal('orders')}
+                      >
+                        미체결 조회 · 주문 취소
+                      </button>
+                    </div>
                   </div>
                 </>
               )}
@@ -2872,10 +2996,22 @@ export default function App() {
                   <strong>4종 시뮬레이션(각 1,000경로)</strong>을 동시 실행해 비교합니다.
                 </div>
 
-                <button type="submit" className="btn btn-primary" style={{ inlineSize: '100%' }} disabled={simLoading}>
-                  <TrendingUp size={16} />
-                  {simLoading ? '4종 시뮬레이션 × 1,000회 경로 계산 중...' : '다중 모델 미래 시뮬레이션 비교 실행'}
-                </button>
+                <div style={{ display: 'grid', gap: '0.5rem' }}>
+                  <button type="submit" className="btn btn-primary" style={{ inlineSize: '100%' }} disabled={simLoading}>
+                    <TrendingUp size={16} aria-hidden="true" />
+                    {simLoading ? '4종 시뮬레이션 × 1,000회 경로 계산 중...' : '다중 모델 미래 시뮬레이션 비교 실행'}
+                  </button>
+                  <button
+                    type="button"
+                    className="btn"
+                    style={{ inlineSize: '100%' }}
+                    disabled={simLoading}
+                    onClick={() => void executeSimulation(undefined, undefined, undefined, true)}
+                  >
+                    <RefreshCw size={15} aria-hidden="true" />
+                    {simLoading ? '최신 증시·환율 시세 불러오는 중...' : '최신 시세 강제 새로고침 후 시뮬레이션'}
+                  </button>
+                </div>
               </form>
             </section>
 
@@ -2948,61 +3084,26 @@ export default function App() {
         </div>
       </dialog>
 
-      {/* ==================== MODAL 2: SAVED PORTFOLIOS (`closedby="any"`) ==================== */}
-      <dialog
-        ref={savedDialogRef}
-        className="app-dialog"
-        aria-labelledby={`${baseId}-saved-dlg-title`}
-        {...({ closedby: 'any' } as Record<string, string>)}
-      >
-        <div className="card-title">
-          <span id={`${baseId}-saved-dlg-title`}>저장된 내 포트폴리오</span>
-          <button type="button" className="btn btn-sm" onClick={() => savedDialogRef.current?.close()}>
-            닫기
-          </button>
-        </div>
-        {savedPortfolios.length === 0 ? (
-          <p style={{ color: 'var(--text-muted)' }}>아직 저장된 포트폴리오가 없습니다. 상단 &lsquo;현재 포트폴리오 저장&rsquo; 버튼을 눌러 저장해 보세요.</p>
-        ) : (
-          <div className="alloc-list">
-            {savedPortfolios.map((sp) => (
-              <div key={sp.id} className="alloc-row" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '0.75rem' }}>
-                <div>
-                  <strong>{sp.name}</strong>{' '}
-                  <span className="badge">{sp.base_currency}</span>
-                  <div style={{ fontSize: '0.82rem', color: 'var(--text-muted)' }}>
-                    {sp.allocations.map((a) => `${a.ticker} ${a.weight}%`).join(' · ')}
-                  </div>
-                </div>
-                <div className="btn-group">
-                  <button type="button" className="btn btn-sm btn-primary" onClick={() => loadPortfolioRecord(sp)}>
-                    불러오기
-                  </button>
-                  <button
-                    type="button"
-                    className="btn btn-sm"
-                    onClick={() => jumpToSimulateTarget(`saved:${sp.id}`)}
-                  >
-                    <TrendingUp size={14} /> 시뮬레이션
-                  </button>
-                  <button
-                    type="button"
-                    className="btn btn-sm"
-                    onClick={async () => {
-                      if (sp.id) {
-                        await api.deletePortfolio(sp.id);
-                        setSavedPortfolios(await api.listPortfolios());
-                      }
-                    }}
-                  >
-                    <Trash2 size={14} />
-                  </button>
-                </div>
-              </div>
-            ))}
-          </div>
-        )}
-      </dialog>
+      {/* ==================== MODAL 2: SAVED PORTFOLIOS EXPORT & IMPORT (`closedby="any"`) ==================== */}
+      <SavedPortfoliosModal
+        dialogRef={savedDialogRef}
+        savedPortfolios={savedPortfolios}
+        onLoadPortfolio={loadPortfolioRecord}
+        onSimulatePortfolio={(id) => jumpToSimulateTarget(`saved:${id}`)}
+        onDeletePortfolio={async (id) => {
+          await api.deletePortfolio(id);
+          setSavedPortfolios(await api.listPortfolios());
+        }}
+        onImportPortfolios={async (rawJson: string, mode: PortfolioImportMode) => {
+          const res = await api.importPortfolios({ raw_json: rawJson, mode });
+          setSavedPortfolios(res.portfolios);
+          setStatusMsg({
+            type: 'info',
+            text: `저장 목록 반영 완료 (추가 ${res.added_count}개 · 업데이트 ${res.updated_count}개 · 총 ${res.total_count}개)`,
+          });
+          return res;
+        }}
+      />
 
       {/* ==================== MODAL 3: REPORT EXPORT (`closedby="any"`) ==================== */}
       <dialog
@@ -3055,6 +3156,24 @@ export default function App() {
         promptLoading={promptLoading}
         onRefreshPrompt={refreshPromptBundle}
         onSubmitRawCliOutput={handleApplyRawCliOutput}
+      />
+
+      {/* ==================== MODAL 5: TOSS SECURITIES OPEN API BROKER (`closedby="any"`) ==================== */}
+      <TossBrokerModal
+        dialogRef={tossDialogRef}
+        initialTab={tossModalTab}
+        rebalanceRes={rebalanceRes}
+        baseCurrency={baseCurrency}
+        fxRate={fxRate}
+        serverTossStatus={health?.toss}
+        localBridge={localBridge}
+        pairedBridge={pairedBridge}
+        onOpenCliBridgeModal={() => {
+          tossDialogRef.current?.close();
+          openCliModal('bridge');
+        }}
+        onProbeLocalhost={probeLocalhostCli}
+        onApplySyncedHoldings={handleApplySyncedTossHoldings}
       />
     </div>
   );
